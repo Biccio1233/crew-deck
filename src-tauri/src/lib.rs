@@ -351,7 +351,7 @@ pub fn run() {
                     }
                     era_acceso = acceso;
                     // numerino rosso sull'icona del Dock (al posto delle notifiche: su macOS 26 non arrivano)
-                    let n = segnali::in_attesa(&viste);
+                    let n = segnali::in_attesa(&viste, ora_ms());
                     if n != numero {
                         if let Some(w) = handle.get_webview_window("main") {
                             let _ = w.set_badge_count((n > 0).then_some(n));
