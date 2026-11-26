@@ -72,7 +72,7 @@ Lo skipper sei tu. Regole in una tabella modificabile, non nel codice.
 
 ### 6.4 Notifiche
 Notifica di sistema quando una sessione passa a 🚩 o a 🏁 dopo più di N minuti di lavoro. Silenziabili per progetto. Suono opzionale (fischio da regata).
-*Stato 0.5:* notifica per domanda, permesso (certo dall'hook; stimato dopo 30 s per Codex e pi, una per turno) e turno finito dopo più di 2 minuti o fermo per errore; niente all'avvio né per sessioni automatiche o chiuse; il clic porta in primo piano Crew Deck. Silenzio per progetto e suono restano da fare.
+*Stato 0.5:* niente notifiche di sistema (su macOS 26 quelle della libreria di Tauri non arrivano a schermo); al loro posto il numero rosso sull'icona del Dock con le sessioni che aspettano una risposta (domanda o permesso), escluse le automatiche e le chiuse. Scelta dell'autore del 26/11. Silenzio per progetto e suono restano da fare.
 
 ### 6.5 Azioni (fatto il 23/11 per macOS)
 - **Apri in <app>**: se la sessione è viva, Crew Deck sa dove gira (processo → app ospite → tty) e porta in primo piano **la scheda esatta**: Ghostty, Terminale e iTerm via AppleScript sul tty; cmux via `select-workspace` + `focus-panel` usando il registro `cmux sessions list` (collegamento esatto per id di sessione). cmux accetta comandi da fuori solo in modalità password (Impostazioni › Automazione; password nel portachiavi, servizio `crew-deck`, account `cmux`); altrimenti porta cmux in primo piano. Altre app (VS Code, app Claude/Codex): attivate.

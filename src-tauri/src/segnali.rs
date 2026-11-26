@@ -107,6 +107,11 @@ impl Memoria {
     }
 }
 
+/// Numero sul Dock: le sessioni aperte da una persona che aspettano una risposta.
+pub fn in_attesa(viste: &[Vista]) -> i64 {
+    viste.iter().filter(|v| v.calcolo.stato == Stato::Aspetta && !v.automatica && !v.chiusa).count() as i64
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -400,5 +405,14 @@ mod tests {
         c.chiusa = true;
         m.passaggi(&[vista("a", Stato::Lavora, Motivo::Pensa, 0, Some(0)), vista("b", Stato::Lavora, Motivo::Pensa, 0, Some(0))], 1);
         assert!(m.passaggi(&[a, c], 6).is_empty());
+    }
+
+    #[test]
+    fn numero_sul_dock_conta_solo_le_attese_umane_aperte() {
+        let attesa = vista("a", Stato::Aspetta, Motivo::Domanda, 1, Some(1));
+        let automatica = Vista { automatica: true, ..vista("b", Stato::Aspetta, Motivo::Domanda, 1, Some(1)) };
+        let chiusa = Vista { chiusa: true, ..vista("c", Stato::Aspetta, Motivo::Permesso, 1, Some(1)) };
+        assert_eq!(in_attesa(&[attesa, automatica, chiusa, lavora(1)]), 1);
+        assert_eq!(in_attesa(&[]), 0);
     }
 }

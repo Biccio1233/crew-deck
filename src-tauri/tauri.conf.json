@@ -36,6 +36,9 @@
     ],
     "shortDescription": "La plancia dell'equipaggio dei tuoi agenti AI",
     "category": "DeveloperTool",
-    "copyright": "\u00a9 2026 Crew Deck contributors \u00b7 MIT"
+    "copyright": "© 2026 Crew Deck contributors · MIT",
+    "macOS": {
+      "signingIdentity": "-"
+    }
   }
 }

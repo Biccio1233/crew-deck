@@ -19,23 +19,6 @@ pub fn ora_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
-/// Titolo e corpo della notifica per un evento; `su_cosa` è il riassunto salvato, se c'è.
-pub fn testo_notifica(e: &segnali::Evento, su_cosa: Option<&str>) -> (String, String) {
-    use segnali::Tipo;
-    let titolo = match e.tipo {
-        Tipo::Domanda | Tipo::Permesso => format!("{} ti aspetta", e.progetto),
-        Tipo::Finito => format!("{} ha finito", e.progetto),
-        Tipo::Errore => format!("{} si è fermata per un errore", e.progetto),
-    };
-    // il motivo di un permesso contiene l'inizio del comando: se parla di password non si mostra
-    let corpo = match su_cosa {
-        _ if riservatezza::sensibile(&e.motivo) => "Chiede il permesso per un comando".into(),
-        Some(s) if !s.is_empty() => format!("{} · {}", e.motivo, s),
-        _ => e.motivo.clone(),
-    };
-    (titolo, corpo)
-}
-
 pub struct Plancia(pub Mutex<Scanner>);
 
 fn cartella_riassunti() -> std::path::PathBuf {
@@ -332,19 +315,18 @@ pub fn run() {
     let home = dirs::home_dir().expect("cartella home non trovata");
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_notification::init())
         .manage(Plancia(Mutex::new(Scanner::new(&home))))
         .menu(menu_italiano)
         .setup(|app| {
             // vedetta: ogni 2 secondi rilegge le code dei registri e manda lo stato all'interfaccia
             let handle = app.handle().clone();
             std::thread::spawn(move || {
-                use tauri_plugin_notification::NotificationExt;
                 let mut memoria = segnali::Memoria::default();
                 let dir = cartella_riassunti();
                 let coda = riassunti::Coda::avvia(dir.clone());
                 // a ogni accensione dell'interruttore (anche all'avvio) si accodano le sessioni vive senza riassunto o con uno scaduto
                 let mut era_acceso = false;
+                let mut numero = 0;
                 loop {
                     let mut viste = {
                         let p = handle.state::<Plancia>();
@@ -355,10 +337,6 @@ pub fn run() {
                     con_riassunti(&mut viste, &dir);
                     for e in memoria.passaggi(&viste, ora_ms()) {
                         let v = viste.iter().find(|v| scanner::chiave(v.agente, &v.id) == e.chiave);
-                        if e.notifica {
-                            let (titolo, corpo) = testo_notifica(&e, v.and_then(|v| v.su_cosa.as_deref()));
-                            let _ = handle.notification().builder().title(titolo).body(corpo).show();
-                        }
                         if let Some(v) = v {
                             let attesa = matches!(e.tipo, segnali::Tipo::Domanda | segnali::Tipo::Permesso).then(|| e.motivo.clone());
                             coda.chiedi(lavoro_da(v, attesa));
@@ -372,6 +350,14 @@ pub fn run() {
                         }
                     }
                     era_acceso = acceso;
+                    // numerino rosso sull'icona del Dock (al posto delle notifiche: su macOS 26 non arrivano)
+                    let n = segnali::in_attesa(&viste);
+                    if n != numero {
+                        if let Some(w) = handle.get_webview_window("main") {
+                            let _ = w.set_badge_count((n > 0).then_some(n));
+                        }
+                        numero = n;
+                    }
                     let _ = handle.emit("sessioni", &viste);
                     std::thread::sleep(Duration::from_secs(2));
                 }
@@ -418,28 +404,8 @@ fn menu_italiano<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> tauri::Result<
 }
 
 #[cfg(test)]
-mod prova_notifiche {
+mod prova_riservatezza {
     use super::*;
-    use segnali::{Evento, Tipo};
-
-    fn evento() -> Evento {
-        Evento { chiave: "k".into(), tipo: Tipo::Domanda, progetto: "crew-deck".into(), motivo: "Ti fa una domanda".into(), notifica: true }
-    }
-
-    #[test]
-    fn testo_notifica_domanda() {
-        let (t, c) = testo_notifica(&evento(), Some("Crew Deck — segnali"));
-        assert_eq!(t, "crew-deck ti aspetta");
-        assert_eq!(c, "Ti fa una domanda · Crew Deck — segnali");
-    }
-
-    #[test]
-    fn testo_notifica_comando_sensibile_resta_generico() {
-        let e = Evento { tipo: Tipo::Permesso, motivo: "Chiede il permesso: Esegue: export DB_PASSWORD=x".into(), ..evento() };
-        let (t, c) = testo_notifica(&e, Some("Crew Deck — deploy"));
-        assert_eq!(t, "crew-deck ti aspetta");
-        assert_eq!(c, "Chiede il permesso per un comando");
-    }
 
     #[test]
     fn comando_lungo_con_password_dopo_il_taglio_resta_nascosto() {
@@ -447,18 +413,10 @@ mod prova_notifiche {
         let comando = format!("mysql -u admin -pS3greto!Valore123 -h db.interno --database ordini --execute 'select 1' # password del db{}", " ".repeat(100));
         let etichetta = model::azione_strumento("Bash", &serde_json::json!({ "command": comando }));
         assert!(!etichetta.contains("S3greto"), "{etichetta}");
-        let e = Evento { tipo: Tipo::Permesso, motivo: format!("Chiede il permesso: {etichetta}"), ..evento() };
-        assert_eq!(testo_notifica(&e, None).1, "Chiede il permesso per un comando");
-        // e verso Haiku: il motivo dell'attesa è sensibile, il riassunto si salta
-        assert!(riservatezza::sensibile(&e.motivo));
+        // verso Haiku: il motivo dell'attesa è sensibile, il riassunto si salta
+        assert!(riservatezza::sensibile(&format!("Chiede il permesso: {etichetta}")));
         // stessa regola per l'etichetta di Codex, costruita a parte
         assert!(model::corto_riservato(&comando, 60).contains("credenziali"));
-    }
-
-    #[test]
-    fn testo_notifica_senza_riassunto() {
-        let (_, c) = testo_notifica(&evento(), None);
-        assert_eq!(c, "Ti fa una domanda");
     }
 }
 
