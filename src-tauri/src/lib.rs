@@ -2,9 +2,11 @@
 pub mod adapters;
 pub mod azioni;
 pub mod carteggio;
+pub mod documenti;
 pub mod localizza;
 pub mod engine;
 pub mod model;
+pub mod pty;
 pub mod scanner;
 pub mod riassunti;
 pub mod riservatezza;
