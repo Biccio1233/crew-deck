@@ -146,3 +146,14 @@ crew-deck/
 **Altri agenti** (Gemini CLI, OpenCode, Aider…): un lettore per ciascuno quando qualcuno lo installa, partendo da Gemini. Nessun lettore viene dichiarato pronto senza un collaudo su registri veri.
 
 **Tappe**: 0.5 collaudo + versione di prova per i colleghi · 0.6 torretta, notifiche, impostazioni, hook · 0.7 server remoti · 0.8 Arsenale, Flotta, costi dei compiti affidati · 0.9 esito dei prompt, giornale di bordo, lettore Gemini · 0.10 Carta nautica, Porto servizi, Cassaforte · 1.0 inglese, firma Apple, audit di sicurezza, prova di carico, documentazione, rilascio pubblico.
+
+## 11. Crew Deck 2 — il terminale (02/12/2026)
+
+Crew Deck non è più solo una plancia che guarda gli agenti da fuori: diventa anche il terminale in cui girano, con un editor Markdown affiancato. La specifica di questa parte è in `docs/SPEC-terminale.md` (Fase 0 e Fase 1 nello scope del prossimo rilascio, fasi successive fuori scope).
+
+Cosa cambia rispetto a quanto scritto sopra:
+- **Principio 1** («locale e in sola lettura, non tocca le sessioni»): vale ancora per le sessioni che girano fuori da Crew Deck (altri terminali, app, server). Le sessioni aperte nel terminale di Crew Deck sono sue: le crea, ci scrive su richiesta dell'utente, le termina solo con una scelta esplicita.
+- **Azioni (§6.5)**: per le sessioni del terminale interno «Apri» porta alla scheda giusta senza passare da AppleScript; il Carteggio inserisce il prompt nella sessione con bracketed paste, senza Invio.
+- **Stati (§5)**: per le sessioni interne si aggiungono le fonti certe del terminale (processo vivo, exit code, sequenze OSC 133).
+- **Codice**: `src-tauri/src/pty.rs` (shell in un PTY reale) e `src-tauri/src/documenti.rs` (file Markdown confinati al progetto, salvataggio sicuro) vengono dalla prova tecnica; per ora non sono collegati all'interfaccia.
+- Lo stato del lavoro precedente è conservato nell'etichetta git `v0.4-monitor`.
