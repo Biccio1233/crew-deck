@@ -8,7 +8,7 @@ use std::{
     io::{self, Read, Write},
     path::PathBuf,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc, Arc, Mutex,
     },
     time::Duration,
@@ -51,9 +51,33 @@ struct Sessione {
     // ponytail: la coda non ha limite; un programma che non legge mai la fa crescere finché la scheda resta aperta.
     input: mpsc::Sender<Vec<u8>>,
     shell: Option<u32>,
+    // vera appena `wait` ritorna: da lì il PID della shell può essere riusato e non si segnala più
+    morta: Arc<AtomicBool>,
     cartella: PathBuf,
     stato: Arc<Mutex<Stato>>,
     ascoltatori: Arc<Mutex<Vec<Ascoltatore>>>,
+}
+
+/// Chi va forzato con SIGKILL se ignora il SIGHUP.
+struct Fine {
+    gruppo: Option<libc::pid_t>,
+    shell: Option<libc::pid_t>,
+    morta: Arc<AtomicBool>,
+}
+
+impl Fine {
+    fn shell_viva(&self) -> bool {
+        !self.morta.load(Ordering::SeqCst)
+    }
+
+    fn forza(self) {
+        // ponytail: il gruppo non si può riconoscere con certezza (macOS non ha pidfd); il suo numero torna
+        // libero solo quando tutti i suoi processi sono finiti, e in 2 s il riuso è praticamente impossibile.
+        unsafe {
+            if let Some(g) = self.gruppo.filter(|g| Some(*g) != self.shell) { libc::killpg(g, libc::SIGKILL); }
+            if let (Some(p), true) = (self.shell, self.shell_viva()) { libc::kill(p, libc::SIGKILL); }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -93,6 +117,7 @@ impl PtyService {
         let id = self.prossimo.fetch_add(1, Ordering::Relaxed) + 1;
         let shell = child.process_id();
         let stato = Arc::new(Mutex::new(Stato::InEsecuzione));
+        let morta = Arc::new(AtomicBool::new(false));
         let ascoltatori: Arc<Mutex<Vec<Ascoltatore>>> = Arc::new(Mutex::new(vec![primo(id)]));
         let (input, coda) = mpsc::channel::<Vec<u8>>();
         std::thread::spawn(move || {
@@ -107,6 +132,7 @@ impl PtyService {
             master: pair.master,
             input,
             shell,
+            morta: morta.clone(),
             cartella: config.working_directory,
             stato: stato.clone(),
             ascoltatori: ascoltatori.clone(),
@@ -131,6 +157,7 @@ impl PtyService {
         // può tenere aperto il terminale, ma la scheda deve risultare chiusa quando la shell esce.
         std::thread::spawn(move || {
             let esito = child.wait();
+            morta.store(true, Ordering::SeqCst);
             // si lascia arrivare l'ultimo output prima dell'avviso di fine
             let _ = fine_lettura.recv_timeout(Duration::from_millis(300));
             let fine = match esito {
@@ -168,38 +195,41 @@ impl PtyService {
     /// Termina la sessione: SIGHUP alla shell e al gruppo in primo piano, SIGKILL dopo la grazia
     /// a chi è ancora vivo. Torna subito; la sessione esce dall'elenco.
     pub fn kill(&self, id: u64) {
-        let Some(s) = blocca(&self.sessioni).remove(&id) else { return };
+        if let Some(f) = self.termina(id) {
+            std::thread::spawn(move || { std::thread::sleep(GRAZIA); f.forza(); });
+        }
+    }
+
+    /// Solo alla chiusura esplicita dell'app. Aspetta (al massimo la grazia) e forza prima di tornare:
+    /// dopo, l'app esce e un thread non farebbe in tempo.
+    pub fn kill_tutte(&self) {
+        let ids: Vec<u64> = blocca(&self.sessioni).keys().copied().collect();
+        let fini: Vec<Fine> = ids.into_iter().filter_map(|id| self.termina(id)).collect();
+        let limite = std::time::Instant::now() + GRAZIA;
+        while fini.iter().any(Fine::shell_viva) && std::time::Instant::now() < limite {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        for f in fini { f.forza(); }
+    }
+
+    /// Toglie la sessione e manda SIGHUP; restituisce ciò che serve per il SIGKILL, se resta qualcuno da forzare.
+    fn termina(&self, id: u64) -> Option<Fine> {
+        let s = blocca(&self.sessioni).remove(&id)?;
         let gruppo = s.master.process_group_leader().filter(|g| *g > 1);
         let shell = s.shell.map(|p| p as libc::pid_t).filter(|p| *p > 1);
-        let stato = s.stato.clone();
-        // chiudere il master toglie il terminale a tutti i processi della scheda
+        let morta = s.morta.clone();
+        // chiudere il master toglie il terminale a tutti i processi della scheda (il sistema manda SIGHUP
+        // al gruppo in primo piano): con la shell già finita non si segnala nulla a mano, il PID può essere riusato
         drop(s);
-        if !matches!(*blocca(&stato), Stato::InEsecuzione) && gruppo == shell {
-            return;
+        if morta.load(Ordering::SeqCst) {
+            return None;
         }
         // gruppo: il comando in primo piano (top, una CLI); shell: zsh, che inoltra ai suoi job
         unsafe {
-            if let Some(g) = gruppo { libc::killpg(g, libc::SIGHUP); }
+            if let Some(g) = gruppo.filter(|g| Some(*g) != shell) { libc::killpg(g, libc::SIGHUP); }
             if let Some(p) = shell { libc::kill(p, libc::SIGHUP); }
         }
-        std::thread::spawn(move || {
-            std::thread::sleep(GRAZIA);
-            // ponytail: dopo 2 s un PID potrebbe in teoria essere stato riusato; per la shell si controlla lo stato,
-            // per il gruppo si accetta il rischio (servirebbe un pidfd, che macOS non ha).
-            let shell_viva = matches!(*blocca(&stato), Stato::InEsecuzione);
-            unsafe {
-                if let Some(g) = gruppo { if g != shell.unwrap_or(0) || shell_viva { libc::killpg(g, libc::SIGKILL); } }
-                if let (Some(p), true) = (shell, shell_viva) { libc::kill(p, libc::SIGKILL); }
-            }
-        });
-    }
-
-    /// Solo alla chiusura esplicita dell'app.
-    pub fn kill_tutte(&self) {
-        let ids: Vec<u64> = blocca(&self.sessioni).keys().copied().collect();
-        for id in ids {
-            self.kill(id);
-        }
+        Some(Fine { gruppo, shell, morta })
     }
 
     pub fn vive(&self) -> usize {
@@ -385,6 +415,22 @@ mod tests {
         let limite = Instant::now() + GRAZIA + Duration::from_secs(3);
         while unsafe { libc::kill(pid, 0) } == 0 && Instant::now() < limite { std::thread::sleep(Duration::from_millis(50)); }
         assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "il programma che ignora SIGHUP è ancora vivo");
+    }
+
+    #[test]
+    fn closing_the_app_kills_a_program_that_ignores_sighup_before_returning() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = PtyService::default();
+        let (id, rx) = apri(&t, dir.path());
+        let mut buf = Vec::new();
+        let pidfile = dir.path().join("pid");
+        t.write(id, format!("/usr/bin/python3 -c 'import os,signal,time; signal.signal(signal.SIGHUP, signal.SIG_IGN); open(\"{}\",\"w\").write(str(os.getpid())); print(\"OSTINATO\", flush=True); time.sleep(60)'\r", pidfile.display()).as_bytes()).unwrap();
+        aspetta(&rx, b"OSTINATO\r\n", &mut buf);
+        let pid: i32 = fs::read_to_string(&pidfile).unwrap().trim().parse().unwrap();
+        t.kill_tutte();
+        // l'app esce subito dopo: il SIGKILL non può restare affidato a un thread
+        std::thread::sleep(Duration::from_millis(100));
+        assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "dopo kill_tutte il programma è ancora vivo");
     }
 
     #[test]
