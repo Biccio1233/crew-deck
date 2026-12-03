@@ -43,9 +43,9 @@
     fit.fit();
     const output = new Channel<ArrayBuffer | number[]>();
     output.onmessage = (b) => t.write(b instanceof ArrayBuffer ? new Uint8Array(b) : Uint8Array.from(b));
-    let id: number;
+    let id: number, cartellaVera: string;
     try {
-      id = await invoke<number>("term_apri", { cartella: dir ?? null, cols: t.cols, rows: t.rows, output });
+      ({ id, cartella: cartellaVera } = await invoke<{ id: number; cartella: string }>("term_apri", { cartella: dir ?? null, cols: t.cols, rows: t.rows, output }));
     } catch (e) {
       t.dispose(); el.remove();
       problema = String(e);
@@ -60,7 +60,6 @@
     t.onData(scrivi);
     t.onBinary(scrivi);
     t.onResize(({ cols, rows }) => { invoke("term_ridimensiona", { id, cols, rows }).catch(() => {}); });
-    const cartellaVera = dir ?? "~";
     schede = [...schede, { id, cartella: cartellaVera, nome: nomeDi(cartellaVera), stato: "vivo" }];
     attiva = id;
     t.focus();

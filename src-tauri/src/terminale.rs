@@ -12,9 +12,15 @@ struct CambioStato {
     errore: Option<String>,
 }
 
-/// Apre una sessione nella cartella indicata (o nella home) e manda l'output sul canale.
-#[tauri::command]
-pub fn term_apri(app: AppHandle, pty: State<PtyService>, cartella: Option<String>, cols: u16, rows: u16, output: Channel<InvokeResponseBody>) -> Result<u64, String> {
+/// Sessione aperta: l'interfaccia riceve la cartella vera, così una scheda nuova parte da lì (non da «~»).
+#[derive(Serialize)]
+pub struct Aperta {
+    id: u64,
+    cartella: String,
+}
+
+/// Cartella in cui parte la shell: quella indicata, altrimenti la home.
+fn cartella_di_partenza(cartella: Option<String>) -> Result<PathBuf, String> {
     let dir = match cartella {
         Some(c) if !c.is_empty() => PathBuf::from(c),
         _ => dirs::home_dir().ok_or("Cartella home non trovata.")?,
@@ -22,13 +28,21 @@ pub fn term_apri(app: AppHandle, pty: State<PtyService>, cartella: Option<String
     if !dir.is_dir() {
         return Err(format!("La cartella non esiste o non è accessibile: {}", dir.display()));
     }
+    Ok(dir)
+}
+
+/// Apre una sessione nella cartella indicata (o nella home) e manda l'output sul canale.
+#[tauri::command]
+pub fn term_apri(app: AppHandle, pty: State<PtyService>, cartella: Option<String>, cols: u16, rows: u16, output: Channel<InvokeResponseBody>) -> Result<Aperta, String> {
+    let dir = cartella_di_partenza(cartella)?;
+    let testo = dir.to_string_lossy().into_owned();
     let id = pty.create(SessionConfig { working_directory: dir }, cols, rows).map_err(|e| format!("La shell non è partita: {e}"))?;
     pty.subscribe(id, move |e: &Event| match e {
         Event::Output(b) => output.send(InvokeResponseBody::Raw(b.clone())).is_ok(),
         Event::Exit(c) => { let _ = app.emit("terminale-stato", CambioStato { id, codice: Some(*c), errore: None }); true }
         Event::Error(m) => { let _ = app.emit("terminale-stato", CambioStato { id, codice: None, errore: Some(m.clone()) }); true }
     }).map_err(|e| e.to_string())?;
-    Ok(id)
+    Ok(Aperta { id, cartella: testo })
 }
 
 #[tauri::command]
@@ -57,4 +71,24 @@ pub fn term_elenco(pty: State<PtyService>) -> Vec<Info> {
 pub fn term_esci(app: AppHandle, pty: State<PtyService>) {
     pty.kill_tutte();
     app.exit(0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cartella_di_partenza;
+
+    #[test]
+    fn senza_cartella_parte_dalla_home_vera() {
+        let home = dirs::home_dir().unwrap();
+        assert_eq!(cartella_di_partenza(None).unwrap(), home);
+        assert_eq!(cartella_di_partenza(Some(String::new())).unwrap(), home);
+    }
+
+    #[test]
+    fn la_tilde_non_e_una_cartella() {
+        // la scheda nuova deve ricevere la cartella vera della scheda attiva, mai «~»
+        assert!(cartella_di_partenza(Some("~".into())).is_err());
+        let tmp = std::env::temp_dir();
+        assert_eq!(cartella_di_partenza(Some(tmp.to_string_lossy().into())).unwrap(), tmp);
+    }
 }
