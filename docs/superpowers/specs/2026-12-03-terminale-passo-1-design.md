@@ -3,11 +3,11 @@
 Data: 2026-12-03 · Ramo: `terminale` · Riferimenti: `docs/SPEC-terminale.md`, `SPEC.md` §11
 
 ## Perché
-Crew Deck guarda gli agenti da fuori e deve indovinare in quale terminale girano. Fabrizio vuole le funzioni di Crew Deck (chi ti aspetta, Carteggio) dentro il terminale dove lavora. Questo passo crea la base: sessioni di shell vere dentro Crew Deck, con la Plancia sempre in vista accanto.
+Crew Deck guarda gli agenti da fuori e deve indovinare in quale terminale girano. Il proprietario vuole le funzioni di Crew Deck (chi ti aspetta, Carteggio) dentro il terminale dove lavora. Questo passo crea la base: sessioni di shell vere dentro Crew Deck, con la Plancia sempre in vista accanto.
 
 ## Approcci considerati
 - **A. Terminale come quarta linguetta** accanto a Plancia, Carteggio e Debriefing. Cambiamento minimo, ma Plancia e terminale non si vedono insieme: andrebbe rifatto più avanti.
-- **B. Terminale al centro, Plancia come barra laterale** (scelto da Fabrizio, 03/12). È la forma finale del prodotto: mentre si scrive si vede chi aspetta. Carteggio e Debriefing si aprono nell'area centrale al posto del terminale.
+- **B. Terminale al centro, Plancia come barra laterale** (scelta del 03/12). È la forma finale del prodotto: mentre si scrive si vede chi aspetta. Carteggio e Debriefing si aprono nell'area centrale al posto del terminale.
 
 ## Obiettivi del passo
 1. Motore PTY a più sessioni: ogni sessione ha un ID, il suo processo, la sua cartella e il suo stato.
@@ -44,4 +44,4 @@ OSC 133/7, cronologia, suggerimenti, editor Markdown, copia alla selezione, ripr
 
 ## Verifica
 - Test Rust: due sessioni con cartelle diverse indipendenti; abbonamento perso e rifatto su una sessione viva; `kill` di una non tocca l'altra; output veloce (`yes | head -100000`) arriva tutto; i test di oggi restano verdi.
-- A mano (Fabrizio): aprire due schede, `cd` diversi, `top` e ridimensionamento, Ctrl+C, chiusura con processo vivo.
+- A mano: aprire due schede, `cd` diversi, `top` e ridimensionamento, Ctrl+C, chiusura con processo vivo.
