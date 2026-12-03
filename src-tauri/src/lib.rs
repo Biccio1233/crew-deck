@@ -11,6 +11,7 @@ pub mod scanner;
 pub mod riassunti;
 pub mod riservatezza;
 pub mod segnali;
+pub mod terminale;
 
 use scanner::{Scanner, Vista};
 use std::sync::Mutex;
@@ -318,6 +319,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .manage(Plancia(Mutex::new(Scanner::new(&home))))
+        .manage(pty::PtyService::default())
         .menu(menu_italiano)
         .setup(|app| {
             // vedetta: ogni 2 secondi rilegge le code dei registri e manda lo stato all'interfaccia
@@ -366,9 +368,24 @@ pub fn run() {
             });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![sessioni, apri_sessione, giudica_prompt, riscrivi_prompt, suggerisci_risposta, invia_prompt, nuova_sessione, scegli_cartella, riga_cervello, crea_cervello, chiudi_sessione, stato_cmux, debriefing, hook_attese, attiva_hook_attese, imposta_riassunti])
-        .run(tauri::generate_context!())
-        .expect("errore all'avvio di Crew Deck");
+        .invoke_handler(tauri::generate_handler![sessioni, apri_sessione, giudica_prompt, riscrivi_prompt, suggerisci_risposta, invia_prompt, nuova_sessione, scegli_cartella, riga_cervello, crea_cervello, chiudi_sessione, stato_cmux, debriefing, hook_attese, attiva_hook_attese, imposta_riassunti,
+            terminale::term_apri, terminale::term_scrivi, terminale::term_ridimensiona, terminale::term_chiudi, terminale::term_elenco, terminale::term_esci])
+        .on_window_event(|window, event| {
+            // Con shell vive la finestra non si chiude da sola: chiede l'interfaccia, che poi chiama term_esci.
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if window.state::<pty::PtyService>().vive() > 0 {
+                    api.prevent_close();
+                    let _ = window.emit("chiusura-richiesta", ());
+                }
+            }
+        })
+        .build(tauri::generate_context!())
+        .expect("errore all'avvio di Crew Deck")
+        .run(|app, event| {
+            if let tauri::RunEvent::Exit = event {
+                app.state::<pty::PtyService>().kill_tutte();
+            }
+        });
 }
 
 /// Menu dell'app in italiano: quello predefinito di Tauri è in inglese. Modifica serve anche a ⌘C/⌘V nei campi.

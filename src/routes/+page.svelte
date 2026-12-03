@@ -5,6 +5,7 @@
   import Icona from "$lib/Icona.svelte";
   import Carteggio from "$lib/Carteggio.svelte";
   import Debriefing from "$lib/Debriefing.svelte";
+  import Terminali, { type Scheda } from "$lib/Terminali.svelte";
 
   type Stato = "aspetta" | "lavora" | "finito" | "inattivo";
   type Vista = {
@@ -41,7 +42,13 @@
   const AGENTI: Record<string, string> = { claude: "Claude Code", codex: "Codex", pi: "pi" };
 
   let sessioni = $state<Vista[]>([]);
-  let vista = $state<"plancia" | "carteggio" | "debriefing">("plancia");
+  let vista = $state<"terminale" | "plancia" | "carteggio" | "debriefing">("terminale");
+  // terminale interno (Terminali.svelte); la barra laterale mostra le sue schede e gli agenti
+  let schede = $state<Scheda[]>([]);
+  let schedaAttiva = $state<number | null>(null);
+  let terminali: Terminali | undefined = $state();
+  const ORDINE: Record<Stato, number> = { aspetta: 0, lavora: 1, finito: 2, inattivo: 3 };
+  function vaiA(s: Vista) { aperta = chiave(s); filtro = "attivi"; vista = "plancia"; }
   let destinazione = $state<string | null>(null);
   function scriviA(s: Vista) { destinazione = `${s.agente}:${s.id}`; vista = "carteggio"; }
   let filtro = $state<Stato | "attivi">("attivi");
@@ -56,6 +63,7 @@
   let mostraChiuse = $state(false);
   const umane = $derived(sessioni.filter((s) => (automatiche || !s.automatica) && !s.chiusa));
   const chiuse = $derived(sessioni.filter((s) => s.chiusa && (automatiche || !s.automatica)));
+  const equipaggio = $derived([...umane].filter((s) => s.stato !== "inattivo").sort((a, b) => ORDINE[a.stato] - ORDINE[b.stato] || b.ultima_attivita - a.ultima_attivita));
   const conta = $derived(
     Object.fromEntries(SEZIONI.map(({ stato }) => [stato, umane.filter((s) => s.stato === stato).length])) as Record<Stato, number>
   );
@@ -189,6 +197,7 @@
     </div>
 
     <nav class="sezioni" aria-label="Sezioni">
+      <button aria-current={vista === "terminale"} onclick={() => (vista = "terminale")}>Terminale</button>
       <button aria-current={vista === "plancia"} onclick={() => (vista = "plancia")}>Plancia{#if conta.aspetta}<span class="pallino" title="Qualcuno ti aspetta"></span>{/if}</button>
       <button aria-current={vista === "carteggio"} onclick={() => (vista = "carteggio")}>Carteggio</button>
       <button aria-current={vista === "debriefing"} onclick={() => (vista = "debriefing")}>Debriefing</button>
@@ -206,12 +215,37 @@
     </div>
   </header>
 
+  <div class="corpo">
+  <aside class="equipaggio" aria-label="Equipaggio">
+    <div class="titolo-lato">Terminale<button class="piu-lato" title="Nuova scheda" aria-label="Nuova scheda del terminale" onclick={() => { vista = "terminale"; terminali?.nuova(); }}>+</button></div>
+    <ul>
+      {#each schede as t (t.id)}
+        <li><button class="voce" aria-current={vista === "terminale" && t.id === schedaAttiva} title={t.cartella} onclick={() => { schedaAttiva = t.id; vista = "terminale"; }}>
+          <span class="pt {t.stato}" aria-hidden="true"></span><span class="voce-nome">{t.nome}</span>
+          <span class="voce-stato">{t.stato === "vivo" ? "aperta" : t.stato === "terminata" ? `codice ${t.codice}` : "disconnessa"}</span>
+        </button></li>
+      {/each}
+    </ul>
+    <div class="titolo-lato">Agenti{#if conta.aspetta}<span class="pallino" title="Qualcuno ti aspetta"></span>{/if}</div>
+    <ul>
+      {#each equipaggio as s (chiave(s))}
+        <li><button class="voce {s.stato}" onclick={() => vaiA(s)} title={s.motivo}>
+          <span class="ico-lato"><Icona stato={s.stato} /></span><span class="voce-nome">{s.progetto}</span>
+          <span class="voce-stato">{s.stato === "aspetta" ? "ti aspetta" : s.stato === "lavora" ? "lavora" : "finito"}</span>
+        </button></li>
+      {:else}
+        <li class="nessuno">{caricato ? "Nessun agente al lavoro" : "…"}</li>
+      {/each}
+    </ul>
+  </aside>
+  <div class="centro">
+  <Terminali bind:this={terminali} bind:schede bind:attiva={schedaAttiva} visibile={vista === "terminale"} />
   {#if vista === "carteggio"}
     <Carteggio sessioni={umane} bind:destinazione />
   {:else if vista === "debriefing"}
     <Debriefing />
-  {:else}
-  <main>
+  {:else if vista === "plancia"}
+  <main class="scorre">
     <div class="sottobarra">
     <div class="filtri" role="tablist" aria-label="Filtra per stato">
       <button role="tab" aria-selected={filtro === "attivi"} onclick={() => (filtro = "attivi")}>
@@ -346,6 +380,8 @@
     {/if}
   </main>
   {/if}
+  </div>
+  </div>
 
   {#if esito}
     <div class="esito" class:errore={esito.errore} role="status">
@@ -399,7 +435,27 @@
   }
   :global(button) { font: inherit; color: inherit; }
 
-  .app { min-height: 100vh; display: flex; flex-direction: column; }
+  .app { height: 100vh; display: flex; flex-direction: column; }
+  .corpo { flex: 1; min-height: 0; display: flex; }
+  .centro { flex: 1; min-width: 0; display: flex; flex-direction: column; overflow: auto; }
+  .centro > :global(:not(.terminali)) { flex-shrink: 0; }
+  .equipaggio { width: 220px; flex-shrink: 0; border-right: 1px solid var(--bordo); background: var(--pannello); overflow-y: auto; padding: 8px 0; }
+  .equipaggio ul { list-style: none; margin: 0 0 12px; padding: 0; }
+  .equipaggio li { border: 0; display: block; }
+  .titolo-lato { display: flex; align-items: center; gap: 8px; padding: 6px 14px; font-size: 11px; letter-spacing: 0.06em; text-transform: uppercase; color: var(--testo-3); }
+  .piu-lato { margin-left: auto; border: 0; background: transparent; color: var(--testo-2); cursor: pointer; font-size: 15px; padding: 0 4px; }
+  .piu-lato:hover { color: var(--testo); }
+  .voce { width: 100%; display: flex; align-items: center; gap: 8px; border: 0; background: transparent; padding: 5px 14px; cursor: pointer; text-align: left; color: var(--testo-2); }
+  .voce:hover, .voce[aria-current="true"] { background: var(--riga-hover); color: var(--testo); }
+  .voce.aspetta { color: var(--testo); }
+  .voce-nome { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .voce-stato { font-size: 11.5px; color: var(--testo-3); white-space: nowrap; }
+  .voce.aspetta .voce-stato { color: var(--c-aspetta); }
+  .ico-lato { display: inline-flex; width: 14px; }
+  .pt { width: 7px; height: 7px; border-radius: 50%; background: var(--testo-3); margin: 0 3px; }
+  .pt.vivo { background: oklch(0.72 0.12 150); }
+  .pt.errore { background: oklch(0.65 0.17 30); }
+  .nessuno { padding: 5px 14px; color: var(--testo-3); }
 
   /* barra */
   .barra {
