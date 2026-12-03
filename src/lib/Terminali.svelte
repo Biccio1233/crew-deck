@@ -20,19 +20,27 @@
   let host: HTMLDivElement;
   let problema = $state<string | null>(null);
   // Conferma dentro l'app: window.confirm nel webview di Tauri non mostra nulla e risponde sempre «no».
-  let domanda = $state<{ testo: string; si: string; risolvi: (ok: boolean) => void } | null>(null);
+  // <dialog> con showModal(): il resto della pagina diventa inerte, Tab resta dentro, Esc annulla.
+  let domanda = $state<{ testo: string; si: string; risolvi: (ok: boolean) => void; prima: Element | null } | null>(null);
+  let finestra = $state<HTMLDialogElement>();
   let annullaBtn = $state<HTMLButtonElement>();
   function chiedi(testo: string, si: string): Promise<boolean> {
     domanda?.risolvi(false);
-    return new Promise((risolvi) => { domanda = { testo, si, risolvi }; });
+    return new Promise((risolvi) => { domanda = { testo, si, risolvi, prima: domanda?.prima ?? document.activeElement }; });
   }
   function rispondi(ok: boolean) {
     const d = domanda;
     domanda = null;
+    finestra?.close();
     d?.risolvi(ok);
-    if (attiva !== null) terminali.get(attiva)?.t.focus();
+    // il focus torna dov'era (il terminale, o un controllo di un'altra vista)
+    if (d?.prima instanceof HTMLElement && d.prima.isConnected) d.prima.focus();
   }
-  $effect(() => { if (domanda) annullaBtn?.focus(); });
+  $effect(() => {
+    if (domanda && finestra && !finestra.open) { finestra.showModal(); annullaBtn?.focus(); }
+  });
+  // stati arrivati prima che la scheda sia in elenco (shell uscita durante l'avvio)
+  const statiInAnticipo = new Map<number, { codice: number | null; errore: string | null }>();
   const terminali = new Map<number, { t: Terminal; fit: FitAddon; el: HTMLDivElement }>();
   const tauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
@@ -75,6 +83,8 @@
     t.onBinary(scrivi);
     t.onResize(({ cols, rows }) => { invoke("term_ridimensiona", { id, cols, rows }).catch(() => {}); });
     schede = [...schede, { id, cartella: cartellaVera, nome: nomeDi(cartellaVera), stato: "vivo" }];
+    const giaFinita = statiInAnticipo.get(id);
+    if (giaFinita) { statiInAnticipo.delete(id); applicaStato(id, giaFinita); }
     attiva = id;
     t.focus();
   }
@@ -90,6 +100,13 @@
     const i = schede.findIndex((x) => x.id === id);
     schede = schede.filter((x) => x.id !== id);
     if (attiva === id) attiva = schede[Math.min(i, schede.length - 1)]?.id ?? null;
+  }
+
+  function applicaStato(id: number, p: { codice: number | null; errore: string | null }) {
+    schede = schede.map((s) => s.id !== id ? s : p.errore !== null
+      ? { ...s, stato: "errore", errore: p.errore }
+      : { ...s, stato: "terminata", codice: p.codice ?? undefined });
+    terminali.get(id)?.t.write(`\r\n\x1b[2m[sessione terminata${p.codice !== null ? ` · codice ${p.codice}` : ""}]\x1b[0m\r\n`);
   }
 
   function mostraSolo(el: HTMLDivElement | undefined) {
@@ -109,10 +126,8 @@
     const osserva = new ResizeObserver(() => { if (attiva !== null && visibile) terminali.get(attiva)?.fit.fit(); });
     osserva.observe(host);
     const stato = listen<{ id: number; codice: number | null; errore: string | null }>("terminale-stato", ({ payload: p }) => {
-      schede = schede.map((s) => s.id !== p.id ? s : p.errore !== null
-        ? { ...s, stato: "errore", errore: p.errore }
-        : { ...s, stato: "terminata", codice: p.codice ?? undefined });
-      terminali.get(p.id)?.t.write(`\r\n\x1b[2m[sessione terminata${p.codice !== null ? ` · codice ${p.codice}` : ""}]\x1b[0m\r\n`);
+      if (schede.some((s) => s.id === p.id)) applicaStato(p.id, p);
+      else statiInAnticipo.set(p.id, p);
     });
     const uscita = listen("chiusura-richiesta", async () => {
       const vive = schede.filter((s) => s.stato === "vivo").length;
@@ -142,18 +157,16 @@
   <div class="host" bind:this={host}></div>
 </section>
 
-{#if domanda}
-  <!-- fuori dalla sezione: visibile anche quando il terminale è nascosto (⌘Q dalla Plancia) -->
-  <div class="velo" role="presentation" onkeydown={(e) => { if (e.key === "Escape") rispondi(false); }}>
-    <div class="domanda" role="alertdialog" aria-modal="true" aria-label="Conferma">
-      <p>{domanda.testo}</p>
-      <div class="bottoni">
-        <button class="sec" bind:this={annullaBtn} onclick={() => rispondi(false)}>Annulla</button>
-        <button class="pericolo" onclick={() => rispondi(true)}>{domanda.si}</button>
-      </div>
+<!-- fuori dalla sezione: visibile anche quando il terminale è nascosto (⌘Q dalla Plancia) -->
+<dialog class="domanda" bind:this={finestra} aria-label="Conferma" oncancel={(e) => { e.preventDefault(); rispondi(false); }}>
+  {#if domanda}
+    <p>{domanda.testo}</p>
+    <div class="bottoni">
+      <button class="sec" bind:this={annullaBtn} onclick={() => rispondi(false)}>Annulla</button>
+      <button class="pericolo" onclick={() => rispondi(true)}>{domanda.si}</button>
     </div>
-  </div>
-{/if}
+  {/if}
+</dialog>
 
 <style>
   .terminali { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; background: var(--bg); }
@@ -175,7 +188,7 @@
   .problema { display: flex; justify-content: space-between; gap: 12px; padding: 8px 12px; background: oklch(0.32 0.06 40); color: var(--testo); }
   .problema button { border: 1px solid var(--bordo); background: transparent; border-radius: 6px; cursor: pointer; }
   .vuoto { color: var(--testo-3); padding: 16px; }
-  .velo { position: fixed; inset: 0; z-index: 50; display: grid; place-items: center; background: oklch(0 0 0 / 0.35); }
+  .domanda::backdrop { background: oklch(0 0 0 / 0.35); }
   .domanda { max-width: 420px; padding: 16px 18px; border: 1px solid var(--bordo); border-radius: 10px; background: var(--pannello); color: var(--testo); box-shadow: 0 12px 32px oklch(0 0 0 / 0.3); }
   .domanda p { margin: 0 0 14px; line-height: 1.45; }
   .bottoni { display: flex; justify-content: flex-end; gap: 8px; }

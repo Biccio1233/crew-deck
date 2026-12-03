@@ -1,7 +1,7 @@
 //! Servizio PTY: più sessioni di shell, ognuna con il suo processo, la sua cartella e il suo stato.
 //! Nato dalla prova tecnica «Scrittoio» (02/12/2026); più sessioni dal passo 1 del terminale (03/12/2026).
-//! Il processo si termina solo con `kill`/`kill_tutte`: il `Drop` non uccide nulla.
-use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
+//! Il processo si termina solo con `kill`/`kill_tutte` (SIGHUP, poi SIGKILL a chi resta).
+use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
 use serde::Serialize;
 use std::{
     collections::HashMap,
@@ -9,9 +9,13 @@ use std::{
     path::PathBuf,
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc, Mutex,
+        mpsc, Arc, Mutex,
     },
+    time::Duration,
 };
+
+/// Dopo il SIGHUP, quanto si aspetta prima del SIGKILL.
+const GRAZIA: Duration = Duration::from_secs(2);
 
 pub struct SessionConfig {
     pub working_directory: PathBuf,
@@ -41,12 +45,12 @@ pub struct Info {
     pub stato: Stato,
 }
 
-type Killer = Arc<Mutex<Option<Box<dyn ChildKiller + Send + Sync>>>>;
-
 struct Sessione {
     master: Box<dyn MasterPty + Send>,
-    input: Box<dyn Write + Send>,
-    killer: Killer,
+    // I byte vanno a un thread di scrittura: se il programma non legge, si ferma quel thread, non l'app.
+    // ponytail: la coda non ha limite; un programma che non legge mai la fa crescere finché la scheda resta aperta.
+    input: mpsc::Sender<Vec<u8>>,
+    shell: Option<u32>,
     cartella: PathBuf,
     stato: Arc<Mutex<Stato>>,
     ascoltatori: Arc<Mutex<Vec<Ascoltatore>>>,
@@ -68,7 +72,8 @@ fn manca(id: u64) -> io::Error {
 }
 
 impl PtyService {
-    pub fn create(&self, config: SessionConfig, cols: u16, rows: u16) -> Result<u64, Box<dyn std::error::Error>> {
+    /// `primo` crea l'ascoltatore iniziale (riceve l'id): è registrato prima che parta la lettura, così non si perde il primo output.
+    pub fn create(&self, config: SessionConfig, cols: u16, rows: u16, primo: impl FnOnce(u64) -> Ascoltatore) -> Result<u64, Box<dyn std::error::Error>> {
         let pair = native_pty_system().openpty(size(cols, rows))?;
         let shell = std::env::var_os("SHELL")
             .map(PathBuf::from)
@@ -81,41 +86,58 @@ impl PtyService {
         command.env("COLORTERM", "truecolor");
 
         let mut reader = pair.master.try_clone_reader()?;
-        let input = pair.master.take_writer()?;
+        let mut writer = pair.master.take_writer()?;
         let mut child = pair.slave.spawn_command(command)?;
         drop(pair.slave);
 
         let id = self.prossimo.fetch_add(1, Ordering::Relaxed) + 1;
-        let killer: Killer = Arc::new(Mutex::new(Some(child.clone_killer())));
+        let shell = child.process_id();
         let stato = Arc::new(Mutex::new(Stato::InEsecuzione));
-        let ascoltatori: Arc<Mutex<Vec<Ascoltatore>>> = Arc::default();
+        let ascoltatori: Arc<Mutex<Vec<Ascoltatore>>> = Arc::new(Mutex::new(vec![primo(id)]));
+        let (input, coda) = mpsc::channel::<Vec<u8>>();
+        std::thread::spawn(move || {
+            // finisce quando la sessione viene tolta (canale chiuso) o il PTY non accetta più byte
+            for bytes in coda {
+                if writer.write_all(&bytes).and_then(|_| writer.flush()).is_err() {
+                    break;
+                }
+            }
+        });
         blocca(&self.sessioni).insert(id, Sessione {
             master: pair.master,
             input,
-            killer: killer.clone(),
+            shell,
             cartella: config.working_directory,
             stato: stato.clone(),
             ascoltatori: ascoltatori.clone(),
         });
 
+        let (letto, fine_lettura) = mpsc::channel::<()>();
+        let in_lettura = ascoltatori.clone();
         std::thread::spawn(move || {
-            let pubblica = |evento: Event| blocca(&ascoltatori).retain_mut(|a| a(&evento));
             let mut bytes = [0; 8192];
             loop {
                 match reader.read(&mut bytes) {
                     Ok(0) => break,
-                    Ok(n) => pubblica(Event::Output(bytes[..n].to_vec())),
+                    Ok(n) => { let e = Event::Output(bytes[..n].to_vec()); blocca(&in_lettura).retain_mut(|a| a(&e)); }
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                    // Su macOS la lettura dà EIO quando la shell esce: decide l'esito del processo.
+                    // Su macOS la lettura dà EIO quando l'ultimo processo chiude il terminale.
                     Err(_) => break,
                 }
             }
-            let fine = match child.wait() {
+            let _ = letto.send(());
+        });
+        // L'attesa della shell non dipende dalla fine dell'output: un processo rimasto in background
+        // può tenere aperto il terminale, ma la scheda deve risultare chiusa quando la shell esce.
+        std::thread::spawn(move || {
+            let esito = child.wait();
+            // si lascia arrivare l'ultimo output prima dell'avviso di fine
+            let _ = fine_lettura.recv_timeout(Duration::from_millis(300));
+            let fine = match esito {
                 Ok(s) => { *blocca(&stato) = Stato::Terminata(s.exit_code()); Event::Exit(s.exit_code()) }
                 Err(e) => { *blocca(&stato) = Stato::Disconnessa(e.to_string()); Event::Error(e.to_string()) }
             };
-            blocca(&killer).take();
-            pubblica(fine);
+            blocca(&ascoltatori).retain_mut(|a| a(&fine));
         });
         Ok(id)
     }
@@ -129,11 +151,11 @@ impl PtyService {
         Ok(())
     }
 
+    /// Accoda i byte per la shell e torna subito, anche se il programma in primo piano non legge.
     pub fn write(&self, id: u64, bytes: &[u8]) -> io::Result<()> {
-        let mut sessioni = blocca(&self.sessioni);
-        let s = sessioni.get_mut(&id).ok_or_else(|| manca(id))?;
-        s.input.write_all(bytes)?;
-        s.input.flush()
+        let sessioni = blocca(&self.sessioni);
+        let s = sessioni.get(&id).ok_or_else(|| manca(id))?;
+        s.input.send(bytes.to_vec()).map_err(|_| manca(id))
     }
 
     pub fn resize(&self, id: u64, cols: u16, rows: u16) -> Result<(), Box<dyn std::error::Error>> {
@@ -143,14 +165,33 @@ impl PtyService {
         Ok(())
     }
 
-    /// Termina il processo (se vivo) e toglie la sessione.
+    /// Termina la sessione: SIGHUP alla shell e al gruppo in primo piano, SIGKILL dopo la grazia
+    /// a chi è ancora vivo. Torna subito; la sessione esce dall'elenco.
     pub fn kill(&self, id: u64) {
-        let tolta = blocca(&self.sessioni).remove(&id);
-        if let Some(s) = tolta {
-            if let Some(mut k) = blocca(&s.killer).take() {
-                let _ = k.kill();
-            }
+        let Some(s) = blocca(&self.sessioni).remove(&id) else { return };
+        let gruppo = s.master.process_group_leader().filter(|g| *g > 1);
+        let shell = s.shell.map(|p| p as libc::pid_t).filter(|p| *p > 1);
+        let stato = s.stato.clone();
+        // chiudere il master toglie il terminale a tutti i processi della scheda
+        drop(s);
+        if !matches!(*blocca(&stato), Stato::InEsecuzione) && gruppo == shell {
+            return;
         }
+        // gruppo: il comando in primo piano (top, una CLI); shell: zsh, che inoltra ai suoi job
+        unsafe {
+            if let Some(g) = gruppo { libc::killpg(g, libc::SIGHUP); }
+            if let Some(p) = shell { libc::kill(p, libc::SIGHUP); }
+        }
+        std::thread::spawn(move || {
+            std::thread::sleep(GRAZIA);
+            // ponytail: dopo 2 s un PID potrebbe in teoria essere stato riusato; per la shell si controlla lo stato,
+            // per il gruppo si accetta il rischio (servirebbe un pidfd, che macOS non ha).
+            let shell_viva = matches!(*blocca(&stato), Stato::InEsecuzione);
+            unsafe {
+                if let Some(g) = gruppo { if g != shell.unwrap_or(0) || shell_viva { libc::killpg(g, libc::SIGKILL); } }
+                if let (Some(p), true) = (shell, shell_viva) { libc::kill(p, libc::SIGKILL); }
+            }
+        });
     }
 
     /// Solo alla chiusura esplicita dell'app.
@@ -193,9 +234,8 @@ mod tests {
     }
 
     fn apri(t: &PtyService, dir: &std::path::Path) -> (u64, mpsc::Receiver<Event>) {
-        let id = t.create(SessionConfig { working_directory: dir.to_path_buf() }, 80, 24).unwrap();
         let (tx, rx) = mpsc::channel();
-        t.subscribe(id, move |e: &Event| tx.send(copia(e)).is_ok()).unwrap();
+        let id = t.create(SessionConfig { working_directory: dir.to_path_buf() }, 80, 24, |_| Box::new(move |e: &Event| tx.send(copia(e)).is_ok())).unwrap();
         (id, rx)
     }
 
@@ -274,9 +314,8 @@ mod tests {
     fn losing_and_regaining_a_subscriber_keeps_the_shell_alive() {
         let dir = tempfile::tempdir().unwrap();
         let t = PtyService::default();
-        let id = t.create(SessionConfig { working_directory: dir.path().to_path_buf() }, 80, 24).unwrap();
         let (tx, rx) = mpsc::channel();
-        t.subscribe(id, move |_: &Event| { let _ = tx.send(()); false }).unwrap();
+        let id = t.create(SessionConfig { working_directory: dir.path().to_path_buf() }, 80, 24, |_| Box::new(move |_: &Event| { let _ = tx.send(()); false })).unwrap();
         rx.recv_timeout(Duration::from_secs(10)).unwrap();
         // Nessuno ascolta: la shell deve comunque eseguire.
         t.write(id, b"echo vivo > prova\r").unwrap();
@@ -304,6 +343,61 @@ mod tests {
         aspetta(&rx, b"FINE_42\r\n", &mut buf);
         let righe = buf.windows(3).filter(|p| p == b"y\r\n").count();
         assert_eq!(righe, 100_000);
+        t.kill(id);
+    }
+
+    fn aspetta_fine(rx: &mpsc::Receiver<Event>, entro: Duration) -> Option<u32> {
+        let limite = Instant::now() + entro;
+        while let Ok(e) = rx.recv_timeout(limite.saturating_duration_since(Instant::now())) {
+            match e { Event::Exit(c) => return Some(c), Event::Error(m) => panic!("{m}"), Event::Output(_) => {} }
+        }
+        None
+    }
+
+    #[test]
+    fn a_program_that_does_not_read_input_does_not_block_the_service() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = PtyService::default();
+        let (id, rx) = apri(&t, dir.path());
+        let mut buf = Vec::new();
+        t.write(id, b"/usr/bin/python3 -c 'import tty,time; tty.setraw(0); print(\"RAW_PRONTO\", flush=True); time.sleep(30)'\r").unwrap();
+        aspetta(&rx, b"RAW_PRONTO", &mut buf);
+        // oltre la coda del PTY (circa 1 KB su macOS): prima si bloccava col lock di tutte le sessioni preso
+        let inizio = Instant::now();
+        t.write(id, &vec![b'x'; 64 * 1024]).unwrap();
+        assert_eq!(t.vive(), 1);
+        t.kill(id);
+        assert!(inizio.elapsed() < Duration::from_millis(500), "{:?}", inizio.elapsed());
+        assert!(t.elenco().is_empty());
+    }
+
+    #[test]
+    fn kill_ends_a_foreground_program_that_ignores_sighup() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = PtyService::default();
+        let (id, rx) = apri(&t, dir.path());
+        let mut buf = Vec::new();
+        let pidfile = dir.path().join("pid");
+        t.write(id, format!("/usr/bin/python3 -c 'import os,signal,time; signal.signal(signal.SIGHUP, signal.SIG_IGN); open(\"{}\",\"w\").write(str(os.getpid())); print(\"OSTINATO\", flush=True); time.sleep(60)'\r", pidfile.display()).as_bytes()).unwrap();
+        aspetta(&rx, b"OSTINATO\r\n", &mut buf);
+        let pid: i32 = fs::read_to_string(&pidfile).unwrap().trim().parse().unwrap();
+        t.kill(id);
+        let limite = Instant::now() + GRAZIA + Duration::from_secs(3);
+        while unsafe { libc::kill(pid, 0) } == 0 && Instant::now() < limite { std::thread::sleep(Duration::from_millis(50)); }
+        assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "il programma che ignora SIGHUP è ancora vivo");
+    }
+
+    #[test]
+    fn the_tab_closes_when_the_shell_exits_even_if_a_background_job_keeps_the_terminal() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = PtyService::default();
+        let (id, rx) = apri(&t, dir.path());
+        let mut buf = Vec::new();
+        t.write(id, b"sleep 20 & disown; echo STACCATO_$((1+1))\r").unwrap();
+        aspetta(&rx, b"STACCATO_2", &mut buf);
+        t.write(id, b"exit 3\r").unwrap();
+        assert_eq!(aspetta_fine(&rx, Duration::from_secs(5)), Some(3));
+        assert_eq!(t.vive(), 0);
         t.kill(id);
     }
 }
