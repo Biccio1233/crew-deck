@@ -88,13 +88,15 @@ pub async fn term_primo_piano(pty: State<'_, PtyService>, id: u64) -> Result<Opt
     Ok(nome_programma(&String::from_utf8_lossy(&uscita.stdout)))
 }
 
-/// «/usr/bin/ssh tessa» → «ssh tessa»; taglia le righe troppo lunghe per un'etichetta.
+/// Nome corto del programma per l'etichetta: solo il comando («/usr/bin/top» → «top»), mai gli argomenti,
+/// che possono contenere segreti; per ssh e mosh si aggiunge il server («ssh tessa»).
 fn nome_programma(args: &str) -> Option<String> {
-    let args = args.trim();
-    let (primo, resto) = args.split_once(' ').unwrap_or((args, ""));
+    let mut parti = args.split_whitespace();
+    let primo = parti.next()?;
     let nome = primo.rsplit('/').next().unwrap_or(primo).trim_start_matches('-');
     if nome.is_empty() { return None; }
-    let tutto = if resto.is_empty() { nome.to_string() } else { format!("{nome} {}", resto.trim()) };
+    let server = ["ssh", "mosh"].contains(&nome).then(|| parti.filter(|a| !a.starts_with('-')).last()).flatten();
+    let tutto = match server { Some(s) => format!("{nome} {s}"), None => nome.to_string() };
     Some(if tutto.chars().count() > 32 { format!("{}…", tutto.chars().take(31).collect::<String>()) } else { tutto })
 }
 
@@ -129,11 +131,11 @@ mod tests {
     #[test]
     fn il_nome_del_programma_e_corto_e_senza_percorso() {
         assert_eq!(nome_programma("/usr/bin/ssh tessa\n").as_deref(), Some("ssh tessa"));
+        assert_eq!(nome_programma("ssh -p 2222 -i chiave utente@tessa").as_deref(), Some("ssh utente@tessa"));
         assert_eq!(nome_programma("top").as_deref(), Some("top"));
         assert_eq!(nome_programma("").as_deref(), None);
-        let lungo = nome_programma("python3 -c 'una riga molto lunga che non entra'").unwrap();
-        assert_eq!(lungo.chars().count(), 32);
-        assert!(lungo.ends_with('…'));
+        // gli argomenti possono contenere segreti: non vanno nell'etichetta
+        assert_eq!(nome_programma("mysql -pSEGRETO db").as_deref(), Some("mysql"));
     }
 
     #[test]

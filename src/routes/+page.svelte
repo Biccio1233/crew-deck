@@ -5,7 +5,7 @@
   import Icona from "$lib/Icona.svelte";
   import Carteggio from "$lib/Carteggio.svelte";
   import Debriefing from "$lib/Debriefing.svelte";
-  import Terminali, { type Scheda, etichetta } from "$lib/Terminali.svelte";
+  import Terminali, { type Scheda, etichetta, sezioneDi } from "$lib/Terminali.svelte";
 
   type Stato = "aspetta" | "lavora" | "finito" | "inattivo";
   type Vista = {
@@ -46,6 +46,8 @@
   let vista = $state<"terminale" | "carteggio" | "debriefing">("terminale");
   // larghezza della colonna: resta finché l'app è aperta
   let larghezza = $state(400);
+  // in alto solo le schede della sezione della scheda attiva
+  const sezioneAttiva = $derived.by(() => { const s = schede.find((x) => x.id === schedaAttiva); return s ? sezioneDi(s.cartella) : null; });
   function trascina(e: PointerEvent) {
     const el = e.currentTarget as HTMLElement;
     e.preventDefault(); // niente selezione di testo durante il trascinamento
@@ -76,11 +78,29 @@
   const conta = $derived(
     Object.fromEntries(SEZIONI.map(({ stato }) => [stato, umane.filter((s) => s.stato === stato).length])) as Record<Stato, number>
   );
-  const sezioni = $derived(
-    SEZIONI.filter(({ stato }) => (filtro === "attivi" ? stato !== "inattivo" : filtro === stato))
-      .map((sez) => ({ ...sez, righe: umane.filter((s) => s.stato === sez.stato) }))
-      .filter((sez) => sez.righe.length > 0)
-  );
+  const ORDINE: Record<Stato, number> = { aspetta: 0, lavora: 1, finito: 2, inattivo: 3 };
+  // agente ↔ scheda di Crew Deck: stesso terminale (tty)
+  const schedaDi = (s: Vista) => (s.posizione?.tty ? schede.find((t) => t.tty === s.posizione!.tty) : undefined);
+  // sezione = cartella del progetto: agenti della Plancia (secondo il filtro) e schede senza agente
+  const gruppi = $derived.by(() => {
+    const m = new Map<string, { sezione: string; nome: string; agenti: Vista[]; shell: Scheda[]; attivita: number; aspetta: boolean }>();
+    const gruppo = (c: string) => {
+      const k = sezioneDi(c);
+      if (!m.has(k)) m.set(k, { sezione: k, nome: k.split("/").pop() || k, agenti: [], shell: [], attivita: 0, aspetta: false });
+      return m.get(k)!;
+    };
+    for (const s of umane) {
+      if (filtro === "attivi" ? s.stato === "inattivo" && !schedaDi(s) : s.stato !== filtro) continue;
+      const g = gruppo(s.cartella ?? "senza cartella");
+      g.agenti.push(s);
+      g.attivita = Math.max(g.attivita, s.ultima_attivita);
+      g.aspetta ||= s.stato === "aspetta";
+    }
+    const collegate = new Set(umane.map(schedaDi).filter(Boolean).map((t) => t!.id));
+    for (const t of schede) if (!collegate.has(t.id)) { const g = gruppo(t.cartella); g.shell.push(t); g.attivita = Math.max(g.attivita, ora); }
+    for (const g of m.values()) g.agenti.sort((a, b) => ORDINE[a.stato] - ORDINE[b.stato] || b.ultima_attivita - a.ultima_attivita);
+    return [...m.values()].sort((a, b) => Number(b.aspetta) - Number(a.aspetta) || b.attivita - a.attivita);
+  });
   const naviga = $derived(conta.lavora > 0);
   const conCostoOggi = $derived(
     umane.filter((s) => s.ultima_attivita > ora - 86_400_000 && s.costo_usd).sort((a, b) => b.costo_usd! - a.costo_usd!)
@@ -115,9 +135,38 @@
   const etichettaAzione = (s: Vista) =>
     appDesktop(s) ? `Apri nell'${appDesktop(s)}` : s.posizione ? `Apri in ${nomeApp(s.posizione.app)}` : "Riprendi";
 
-  const raggiungibile = (s: Vista) => !!s.posizione || !!appDesktop(s);
   const apriDettagli = (s: Vista) => (aperta = aperta === chiave(s) ? null : chiave(s));
-  function clicRiga(s: Vista) { if (raggiungibile(s)) apri(s); else apriDettagli(s); }
+  const dove = (s: Vista) => (schedaDi(s) ? "qui" : s.posizione ? nomeApp(s.posizione.app) : appDesktop(s));
+  function vaiAScheda(id: number) { schedaAttiva = id; vista = "terminale"; }
+  // Clic su un agente: la sua scheda se gira qui; se è chiuso lo riprende in una scheda nuova;
+  // se gira in un'altra app chiede se andarci o spostarlo qui (dopo averlo chiuso là).
+  async function clicRiga(s: Vista) {
+    if (inCorso) return;
+    const qui = schedaDi(s);
+    if (qui) return vaiAScheda(qui.id);
+    const fuori = s.posizione ? nomeApp(s.posizione.app) : appDesktop(s);
+    if (!fuori) {
+      if (s.agente === "pi" || !s.cartella) return apri(s);
+      vista = "terminale";
+      return terminali?.nuova(s.cartella, `riprendi:${s.agente}:${s.id}`);
+    }
+    const scelta = await terminali?.scegli(`«${s.progetto}» lavora in ${fuori}.`, [
+      { etichetta: "Sposta qui", valore: "sposta", tipo: "sec" },
+      { etichetta: `Vai in ${fuori}`, valore: "vai" },
+    ]);
+    if (scelta === "vai") return apri(s);
+    if (scelta !== "sposta") return;
+    // si riprende solo quando la Plancia la vede chiusa: due copie della stessa conversazione si pestano i piedi
+    const ora_ = sessioni.find((x) => chiave(x) === chiave(s));
+    if (ora_?.posizione || appDesktop(s)) {
+      esito = { testo: `«${s.progetto}» è ancora aperta in ${fuori}: chiudila lì (per esempio con /exit), poi scegli di nuovo «Sposta qui».`, errore: true };
+      clearTimeout(timerEsito);
+      timerEsito = setTimeout(() => (esito = null), 9000);
+      return;
+    }
+    vista = "terminale";
+    terminali?.nuova(s.cartella ?? undefined, `riprendi:${s.agente}:${s.id}`);
+  }
 
   let esito = $state<{ testo: string; errore: boolean; annulla?: () => void } | null>(null);
   let inCorso = $state<string | null>(null);
@@ -226,10 +275,11 @@
   </header>
 
   <div class="corpo">
-  <aside class="plancia" style="width: {larghezza}px" aria-label="Plancia">
+  <aside class="plancia" style="width: min({larghezza}px, 60vw)" aria-label="Plancia">
     <div class="scorre">
 
     <div class="sottobarra">
+    <button class="nuovo" title="Nuovo agente: scegli la cartella e cosa avviare (⌥ clic: solo terminale nella stessa cartella)" onclick={(e) => { vista = "terminale"; terminali?.nuovaChiedendo(e); }}>+ Nuovo</button>
     <div class="filtri" role="tablist" aria-label="Filtra per stato">
       <button role="tab" aria-selected={filtro === "attivi"} onclick={() => (filtro = "attivi")}>
         Attivi <span class="n">{conta.aspetta + conta.lavora + conta.finito}</span>
@@ -258,7 +308,7 @@
     {/if}
     {#if !caricato}
       <div class="scheletro">{#each [1, 2, 3] as _}<div class="riga-s"></div>{/each}</div>
-    {:else if sezioni.length === 0}
+    {:else if gruppi.length === 0}
       <div class="vuoto">
         <svg viewBox="0 0 28 22" aria-hidden="true"><path class="vela" d="M13 2v13H5z" /><path class="scafo" d="M3 16.5h22l-2.6 3.2H5.6z" /></svg>
         <p class="t">Nessuno in mare</p>
@@ -266,13 +316,17 @@
       </div>
     {/if}
 
-    {#each sezioni as sez (sez.stato)}
-      <section class={sez.stato}>
-        <h2>{sez.titolo} <span>{sez.righe.length}</span></h2>
+    {#each gruppi as g (g.sezione)}
+      <section class="sezione" class:aspetta={g.aspetta}>
+        <h2 title={g.sezione.replace(/^\/Users\/[^/]+/, "~")}>
+          <span class="nome-sezione">{g.nome}</span> <span>{g.agenti.length + g.shell.length}</span>
+          <button class="piu-sezione" title="Nuovo agente in questa sezione" aria-label={`Nuovo agente in ${g.nome}`}
+            onclick={async () => { const c = await terminali?.scegli(`Cosa avvio in «${g.nome}»?`, [{ etichetta: "Solo terminale", valore: "shell", tipo: "sec" }, { etichetta: "Codex", valore: "codex" }, { etichetta: "Claude", valore: "claude" }]); if (c) { vista = "terminale"; terminali?.nuova(g.sezione, c === "shell" ? undefined : c); } }}>+</button>
+        </h2>
         <ul>
-          {#each (espansi[sez.stato] || filtro === sez.stato ? sez.righe : sez.righe.slice(0, LIMITE)) as s (chiave(s))}
-            <li class:aperta={aperta === chiave(s)} class:compatta={compatta(s.stato) && aperta !== chiave(s)}>
-              <button class="riga" onclick={() => clicRiga(s)} aria-expanded={aperta === chiave(s)} title={raggiungibile(s) ? "Vai dove lavora l'agente" : "Mostra i dettagli"}>
+          {#each (espansi[g.sezione] ? g.agenti : g.agenti.slice(0, LIMITE)) as s (chiave(s))}
+            <li class={s.stato} class:aperta={aperta === chiave(s)} class:compatta={compatta(s.stato) && aperta !== chiave(s)}>
+              <button class="riga" onclick={() => clicRiga(s)} title={schedaDi(s) ? "Vai alla sua scheda" : s.posizione || appDesktop(s) ? "Vai dove lavora, o spostalo qui" : "Riprendi in una scheda di Crew Deck"}>
                 <span class="ico"><Icona stato={s.stato} /></span>
                 <span class="principale">
                   <span class="r1">
@@ -286,7 +340,7 @@
                   {#if s.esito}<span class="esito-riga">{s.esito}</span>{/if}
                 </span>
                 <span class="lato">
-                  <span class="tempo">{trascorso(s.da_quando)}{#if s.posizione}<span class="dove" title={s.posizione.tty ?? ""}>{" · "}{nomeApp(s.posizione.app)}</span>{/if}</span>
+                  <span class="tempo">{trascorso(s.da_quando)}{#if dove(s)}<span class="dove" class:qui={!!schedaDi(s)} title={s.posizione?.tty ?? ""}>{" · "}{dove(s) === "qui" ? "qui" : `in ${dove(s)}`}</span>{/if}</span>
                   <span class="etichette">
                     <span class="agente {s.agente}">{AGENTI[s.agente]}</span>
                     {#if appDesktop(s)}<span class="ruolo desk">app</span>{/if}
@@ -296,7 +350,7 @@
                 </span>
               </button>
               <button class="vai" class:viva={!!s.posizione || !!appDesktop(s)} disabled={inCorso === chiave(s) || (!s.posizione && !appDesktop(s) && !s.cartella)}
-                onclick={() => apri(s)} title={s.posizione ? "Porta in primo piano la scheda dove gira" : "Apre una scheda nuova nella cartella e riprende la sessione"}>
+                onclick={() => apri(s)} aria-label={etichettaAzione(s)} title={appDesktop(s) ? `Apre la conversazione nell'${appDesktop(s)}` : s.posizione ? "Porta in primo piano la scheda dove gira" : "Riprende la sessione in un terminale esterno"}>
                 {#if s.posizione || appDesktop(s)}
                   <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 3h7v7M13 3L6.5 9.5M11 9.5V13H3V5h3.5" /></svg>
                 {:else}
@@ -332,10 +386,20 @@
             </li>
           {/each}
         </ul>
-        {#if sez.righe.length > LIMITE && filtro !== sez.stato}
-          <button class="altri" onclick={() => (espansi[sez.stato] = !espansi[sez.stato])}>
-            {espansi[sez.stato] ? "Mostra meno" : `Mostra altre ${sez.righe.length - LIMITE}`}
+        {#if g.agenti.length > LIMITE}
+          <button class="altri" onclick={() => (espansi[g.sezione] = !espansi[g.sezione])}>
+            {espansi[g.sezione] ? "Mostra meno" : `Mostra altri ${g.agenti.length - LIMITE}`}
           </button>
+        {/if}
+        {#if g.shell.length}
+          <ul class="shell">
+            {#each g.shell as t (t.id)}
+              <li><button class="voce" aria-current={vista === "terminale" && t.id === schedaAttiva} title={t.cartella} onclick={() => vaiAScheda(t.id)}>
+                <span class="pt {t.stato}" aria-hidden="true"></span><span class="voce-nome">{etichetta(t)}</span>
+                <span class="voce-stato">{t.agente ? (t.agente === "claude" ? "Claude, in avvio" : "Codex, in avvio") : t.stato === "vivo" ? "shell" : t.stato === "terminata" ? `codice ${t.codice}` : "disconnessa"}</span>
+              </button></li>
+            {/each}
+          </ul>
         {/if}
       </section>
     {/each}
@@ -365,21 +429,12 @@
       </section>
     {/if}
     </div>
-    <div class="schede-lato">
-      <div class="titolo-lato">Terminale<button class="piu-lato" title="Nuova scheda: scegli la cartella (⌥ clic: stessa cartella)" aria-label="Nuova scheda del terminale" onclick={(e) => { vista = "terminale"; terminali?.nuovaChiedendo(e); }}>+</button></div>
-      <ul>
-        {#each schede as t (t.id)}
-          <li><button class="voce" aria-current={vista === "terminale" && t.id === schedaAttiva} title={t.cartella} onclick={() => { schedaAttiva = t.id; vista = "terminale"; }}>
-            <span class="pt {t.stato}" aria-hidden="true"></span><span class="voce-nome">{etichetta(t)}</span>
-            <span class="voce-stato">{t.stato === "vivo" ? "aperta" : t.stato === "terminata" ? `codice ${t.codice}` : "disconnessa"}</span>
-          </button></li>
-        {/each}
-      </ul>
-    </div>
   </aside>
-  <div class="maniglia" role="separator" aria-orientation="vertical" aria-label="Larghezza della Plancia" onpointerdown={trascina}></div>
+  <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
+  <div class="maniglia" role="separator" tabindex="0" aria-orientation="vertical" aria-label="Larghezza della Plancia" aria-valuenow={larghezza} aria-valuemin={260}
+    onpointerdown={trascina} onkeydown={(e) => { if (e.key === "ArrowLeft" || e.key === "ArrowRight") { e.preventDefault(); larghezza = Math.min(Math.max(larghezza + (e.key === "ArrowLeft" ? -20 : 20), 260), Math.round(window.innerWidth * 0.6)); } }}></div>
   <div class="centro">
-  <Terminali bind:this={terminali} bind:schede bind:attiva={schedaAttiva} visibile={vista === "terminale"} />
+  <Terminali bind:this={terminali} bind:schede bind:attiva={schedaAttiva} visibile={vista === "terminale"} sezione={sezioneAttiva} />
   {#if vista === "carteggio"}
     <Carteggio sessioni={umane} bind:destinazione />
   {:else if vista === "debriefing"}
@@ -446,9 +501,6 @@
   .centro > :global(:not(.terminali)) { flex-shrink: 0; }
   .plancia { flex-shrink: 0; display: flex; flex-direction: column; min-width: 0; background: var(--pannello); container-type: inline-size; }
   .plancia .scorre { flex: 1; min-height: 0; overflow-y: auto; padding-bottom: 16px; }
-  .schede-lato { flex-shrink: 0; max-height: 30%; overflow-y: auto; border-top: 1px solid var(--bordo); padding: 6px 0; }
-  .schede-lato ul { list-style: none; margin: 0; padding: 0; }
-  .schede-lato li { border: 0; display: block; }
   .maniglia { user-select: none; touch-action: none; width: 9px; margin-left: -4px; margin-right: -5px; background-clip: content-box; flex-shrink: 0; cursor: col-resize; z-index: 1; border-left: 1px solid var(--bordo); }
   .maniglia:hover { background: var(--bordo); }
   .info { width: 28px; height: 28px; margin: 10px 4px 0 -8px; display: inline-flex; align-items: center; justify-content: center; border: 0; background: transparent; color: var(--testo-3); border-radius: 6px; cursor: pointer; }
@@ -525,7 +577,6 @@
     text-transform: uppercase; color: var(--testo-3); display: flex; gap: 8px;
   }
   h2 span { font-variant-numeric: tabular-nums; }
-  section.aspetta h2 { color: var(--c-aspetta); }
   ul { list-style: none; margin: 0; padding: 0; }
   li { border-top: 1px solid var(--bordo); display: grid; grid-template-columns: minmax(0, 1fr) auto auto auto; align-items: start; }
   li > .dettagli { grid-column: 1 / -1; }
@@ -537,8 +588,8 @@
   .vai svg { width: 13px; height: 13px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
   .vai:hover:not(:disabled) { background: var(--riga-hover); color: var(--testo); }
   .vai.viva { color: var(--testo); }
-  section.aspetta .vai.viva { border-color: var(--c-aspetta); color: var(--c-aspetta); }
-  section.aspetta .vai.viva:hover { background: var(--tinta-aspetta); }
+  li.aspetta .vai.viva { border-color: var(--c-aspetta); color: var(--c-aspetta); }
+  li.aspetta .vai.viva:hover { background: var(--tinta-aspetta); }
   .vai:disabled { opacity: 0.45; cursor: default; }
   .dove { color: var(--testo-3); }
   .chiudi, .chiudi-vuoto { width: 28px; height: 28px; margin: 10px 12px 0 -10px; }
@@ -586,7 +637,16 @@
   .invito .sec { background: transparent; color: var(--testo-2); border: 1px solid var(--bordo); }
   .esito.errore { border-color: var(--c-aspetta); }
   li:last-child { border-bottom: 1px solid var(--bordo); }
-  section.aspetta li { background: var(--tinta-aspetta); }
+  li.aspetta { background: var(--tinta-aspetta); }
+  .nome-sezione { color: var(--testo-2); text-transform: none; letter-spacing: 0; font-size: 12.5px; }
+  section.aspetta h2 { color: var(--c-aspetta); }
+  .piu-sezione { margin-left: auto; border: 0; background: transparent; color: var(--testo-3); cursor: pointer; font-size: 14px; padding: 0 6px; line-height: 1; }
+  .piu-sezione:hover { color: var(--testo); }
+  ul.shell li { border: 0; display: block; }
+  .dove.qui { color: var(--c-finito); }
+  .nuovo { margin-left: 8px; border: 1px solid var(--bordo); background: transparent; color: var(--testo); border-radius: 6px; padding: 4px 10px; cursor: pointer; white-space: nowrap; }
+  .nuovo:hover { background: var(--riga-hover); }
+  .sottobarra { align-items: flex-start; }
 
   .riga {
     width: 100%; min-width: 0; display: grid; grid-template-columns: 28px minmax(0, 1fr) max-content; grid-template-rows: auto; gap: 12px;
@@ -601,7 +661,7 @@
   .principale { overflow: hidden; }
   .titolo { color: var(--testo-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .azione { color: var(--testo); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  section.inattivo .azione, section.finito .azione { color: var(--testo-2); }
+  li.inattivo .azione, li.finito .azione { color: var(--testo-2); }
   .stima {
     margin-left: 8px; font-size: 11px; color: var(--testo-3); border: 1px solid var(--bordo);
     border-radius: 4px; padding: 0 5px;
@@ -652,7 +712,7 @@
   /* colonna stretta: i dati a destra vanno sotto, il pulsante «Apri» resta solo icona */
   @container (max-width: 640px) {
     .riga { grid-template-columns: 28px minmax(0, 1fr); }
-    .riga .lato { grid-column: 2; justify-items: start; grid-auto-flow: column; justify-content: start; align-items: center; gap: 8px; }
+    .riga .lato { grid-column: 2; display: flex; flex-wrap: wrap; justify-content: start; align-items: center; gap: 4px 8px; }
     .vai { width: auto; padding: 4px 7px; margin-right: 8px; }
     .tempo { white-space: nowrap; }
     .vai-testo { display: none; }
