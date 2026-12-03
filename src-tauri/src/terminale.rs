@@ -17,6 +17,19 @@ struct CambioStato {
 pub struct Aperta {
     id: u64,
     cartella: String,
+    tty: Option<String>,
+}
+
+/// Comando da avviare nella scheda appena aperta: solo valori fissi, mai testo libero dalla pagina.
+fn comando_avvio(avvio: &str) -> Result<String, String> {
+    let id_valido = |id: &str| !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+    match avvio.split(':').collect::<Vec<_>>().as_slice() {
+        ["claude"] => Ok("claude".into()),
+        ["codex"] => Ok("codex".into()),
+        ["riprendi", "claude", id] if id_valido(id) => Ok(format!("claude --resume {id}")),
+        ["riprendi", "codex", id] if id_valido(id) => Ok(format!("codex resume {id}")),
+        _ => Err("Avvio non valido.".into()),
+    }
 }
 
 /// Cartella in cui parte la shell: quella indicata, altrimenti la home.
@@ -33,8 +46,9 @@ fn cartella_di_partenza(cartella: Option<String>) -> Result<PathBuf, String> {
 
 /// Apre una sessione nella cartella indicata (o nella home) e manda l'output sul canale.
 #[tauri::command]
-pub fn term_apri(app: AppHandle, pty: State<PtyService>, cartella: Option<String>, cols: u16, rows: u16, output: Channel<InvokeResponseBody>) -> Result<Aperta, String> {
+pub fn term_apri(app: AppHandle, pty: State<PtyService>, cartella: Option<String>, avvio: Option<String>, cols: u16, rows: u16, output: Channel<InvokeResponseBody>) -> Result<Aperta, String> {
     let dir = cartella_di_partenza(cartella)?;
+    let comando = avvio.as_deref().map(comando_avvio).transpose()?;
     let testo = dir.to_string_lossy().into_owned();
     // l'ascoltatore è registrato prima che la shell scriva: il primo prompt non si perde
     let id = pty.create(SessionConfig { working_directory: dir }, cols, rows, move |id| Box::new(move |e: &Event| match e {
@@ -42,7 +56,10 @@ pub fn term_apri(app: AppHandle, pty: State<PtyService>, cartella: Option<String
         Event::Exit(c) => { let _ = app.emit("terminale-stato", CambioStato { id, codice: Some(*c), errore: None }); true }
         Event::Error(m) => { let _ = app.emit("terminale-stato", CambioStato { id, codice: None, errore: Some(m.clone()) }); true }
     })).map_err(|e| format!("La shell non è partita: {e}"))?;
-    Ok(Aperta { id, cartella: testo })
+    // la shell lo legge appena è pronta (i byte aspettano nel terminale)
+    if let Some(c) = comando { pty.write(id, format!("{c}\r").as_bytes()).map_err(|e| e.to_string())?; }
+    let tty = pty.elenco().into_iter().find(|i| i.id == id).and_then(|i| i.tty);
+    Ok(Aperta { id, cartella: testo, tty })
 }
 
 #[tauri::command]
@@ -95,7 +112,19 @@ pub fn term_esci(app: AppHandle, pty: State<PtyService>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{cartella_di_partenza, nome_programma};
+    use super::{cartella_di_partenza, comando_avvio, nome_programma};
+
+    #[test]
+    fn solo_comandi_di_avvio_fissi() {
+        assert_eq!(comando_avvio("claude").as_deref(), Ok("claude"));
+        assert_eq!(comando_avvio("codex").as_deref(), Ok("codex"));
+        assert_eq!(comando_avvio("riprendi:codex:abc-123").as_deref(), Ok("codex resume abc-123"));
+        assert_eq!(comando_avvio("riprendi:claude:0a1b-2c").as_deref(), Ok("claude --resume 0a1b-2c"));
+        assert!(comando_avvio("riprendi:claude:a;rm").is_err());
+        assert!(comando_avvio("riprendi:claude:").is_err());
+        assert!(comando_avvio("bash").is_err());
+        assert!(comando_avvio("claude:extra").is_err());
+    }
 
     #[test]
     fn il_nome_del_programma_e_corto_e_senza_percorso() {
