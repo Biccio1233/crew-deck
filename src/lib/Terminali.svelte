@@ -19,6 +19,20 @@
 
   let host: HTMLDivElement;
   let problema = $state<string | null>(null);
+  // Conferma dentro l'app: window.confirm nel webview di Tauri non mostra nulla e risponde sempre «no».
+  let domanda = $state<{ testo: string; si: string; risolvi: (ok: boolean) => void } | null>(null);
+  let annullaBtn = $state<HTMLButtonElement>();
+  function chiedi(testo: string, si: string): Promise<boolean> {
+    domanda?.risolvi(false);
+    return new Promise((risolvi) => { domanda = { testo, si, risolvi }; });
+  }
+  function rispondi(ok: boolean) {
+    const d = domanda;
+    domanda = null;
+    d?.risolvi(ok);
+    if (attiva !== null) terminali.get(attiva)?.t.focus();
+  }
+  $effect(() => { if (domanda) annullaBtn?.focus(); });
   const terminali = new Map<number, { t: Terminal; fit: FitAddon; el: HTMLDivElement }>();
   const tauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
@@ -68,7 +82,7 @@
   export async function chiudi(id: number) {
     const s = schede.find((x) => x.id === id);
     // ponytail: senza OSC 133 non si sa se un comando sta girando, quindi si chiede sempre con la shell viva.
-    if (s?.stato === "vivo" && !window.confirm(`Chiudere «${s.nome}»? La shell e i comandi che ci girano verranno terminati.`)) return;
+    if (s?.stato === "vivo" && !(await chiedi(`Chiudere «${s.nome}»? La shell e i comandi che ci girano verranno terminati.`, "Termina e chiudi"))) return;
     await invoke("term_chiudi", { id }).catch(() => {});
     terminali.get(id)?.t.dispose();
     terminali.get(id)?.el.remove();
@@ -100,9 +114,9 @@
         : { ...s, stato: "terminata", codice: p.codice ?? undefined });
       terminali.get(p.id)?.t.write(`\r\n\x1b[2m[sessione terminata${p.codice !== null ? ` · codice ${p.codice}` : ""}]\x1b[0m\r\n`);
     });
-    const uscita = listen("chiusura-richiesta", () => {
+    const uscita = listen("chiusura-richiesta", async () => {
       const vive = schede.filter((s) => s.stato === "vivo").length;
-      if (window.confirm(`${vive === 1 ? "C'è un terminale aperto" : `Ci sono ${vive} terminali aperti`}: chiudendo Crew Deck verranno terminati. Chiudere?`)) invoke("term_esci");
+      if (await chiedi(`${vive === 1 ? "C'è un terminale aperto" : `Ci sono ${vive} terminali aperti`}: chiudendo Crew Deck verranno terminati.`, "Termina ed esci")) invoke("term_esci");
     });
     if (schede.length === 0) nuova();
     return () => { osserva.disconnect(); stato.then((f) => f()); uscita.then((f) => f()); };
@@ -128,6 +142,19 @@
   <div class="host" bind:this={host}></div>
 </section>
 
+{#if domanda}
+  <!-- fuori dalla sezione: visibile anche quando il terminale è nascosto (⌘Q dalla Plancia) -->
+  <div class="velo" role="presentation" onkeydown={(e) => { if (e.key === "Escape") rispondi(false); }}>
+    <div class="domanda" role="alertdialog" aria-modal="true" aria-label="Conferma">
+      <p>{domanda.testo}</p>
+      <div class="bottoni">
+        <button class="sec" bind:this={annullaBtn} onclick={() => rispondi(false)}>Annulla</button>
+        <button class="pericolo" onclick={() => rispondi(true)}>{domanda.si}</button>
+      </div>
+    </div>
+  </div>
+{/if}
+
 <style>
   .terminali { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; background: var(--bg); }
   .nascosto { display: none; }
@@ -148,4 +175,10 @@
   .problema { display: flex; justify-content: space-between; gap: 12px; padding: 8px 12px; background: oklch(0.32 0.06 40); color: var(--testo); }
   .problema button { border: 1px solid var(--bordo); background: transparent; border-radius: 6px; cursor: pointer; }
   .vuoto { color: var(--testo-3); padding: 16px; }
+  .velo { position: fixed; inset: 0; z-index: 50; display: grid; place-items: center; background: oklch(0 0 0 / 0.35); }
+  .domanda { max-width: 420px; padding: 16px 18px; border: 1px solid var(--bordo); border-radius: 10px; background: var(--pannello); color: var(--testo); box-shadow: 0 12px 32px oklch(0 0 0 / 0.3); }
+  .domanda p { margin: 0 0 14px; line-height: 1.45; }
+  .bottoni { display: flex; justify-content: flex-end; gap: 8px; }
+  .bottoni button { padding: 6px 12px; border-radius: 6px; cursor: pointer; border: 1px solid var(--bordo); background: transparent; color: var(--testo); }
+  .bottoni .pericolo { background: oklch(0.55 0.17 30); border-color: transparent; color: white; }
 </style>
