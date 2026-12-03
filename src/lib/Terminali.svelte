@@ -1,0 +1,208 @@
+<script lang="ts" module>
+  export type Scheda = {
+    id: number; cartella: string; nome: string;
+    stato: "vivo" | "terminata" | "errore"; codice?: number; errore?: string;
+  };
+</script>
+
+<script lang="ts">
+  // Terminale interno: una scheda per sessione PTY (src-tauri/src/pty.rs).
+  // I terminali restano montati anche quando la vista cambia: lo schermo non si perde.
+  import { invoke, Channel } from "@tauri-apps/api/core";
+  import { listen } from "@tauri-apps/api/event";
+  import { onMount } from "svelte";
+  import { Terminal } from "@xterm/xterm";
+  import { FitAddon } from "@xterm/addon-fit";
+  import "@xterm/xterm/css/xterm.css";
+
+  let { schede = $bindable<Scheda[]>([]), attiva = $bindable<number | null>(null), visibile = true } = $props();
+
+  let host: HTMLDivElement;
+  let problema = $state<string | null>(null);
+  // Conferma dentro l'app: window.confirm nel webview di Tauri non mostra nulla e risponde sempre «no».
+  // <dialog> con showModal(): il resto della pagina diventa inerte, Tab resta dentro, Esc annulla.
+  let domanda = $state<{ testo: string; si: string; risolvi: (ok: boolean) => void; prima: Element | null } | null>(null);
+  let finestra = $state<HTMLDialogElement>();
+  let annullaBtn = $state<HTMLButtonElement>();
+  function chiedi(testo: string, si: string): Promise<boolean> {
+    domanda?.risolvi(false);
+    return new Promise((risolvi) => { domanda = { testo, si, risolvi, prima: domanda?.prima ?? document.activeElement }; });
+  }
+  function rispondi(ok: boolean) {
+    const d = domanda;
+    domanda = null;
+    finestra?.close();
+    d?.risolvi(ok);
+    // il focus torna dov'era (il terminale, o un controllo di un'altra vista)
+    if (d?.prima instanceof HTMLElement && d.prima.isConnected) d.prima.focus();
+  }
+  $effect(() => {
+    if (domanda && finestra && !finestra.open) { finestra.showModal(); annullaBtn?.focus(); }
+  });
+  // stati arrivati prima che la scheda sia in elenco (shell uscita durante l'avvio)
+  const statiInAnticipo = new Map<number, { codice: number | null; errore: string | null }>();
+  const terminali = new Map<number, { t: Terminal; fit: FitAddon; el: HTMLDivElement }>();
+  const tauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+
+  const tema = () => {
+    const css = getComputedStyle(document.documentElement);
+    const v = (n: string, d: string) => css.getPropertyValue(n).trim() || d;
+    return { background: v("--bg", "#151311"), foreground: v("--testo", "#eeeae4"), cursor: v("--testo", "#eeeae4"), selectionBackground: "#4a4640" };
+  };
+  const nomeDi = (c: string) => c.split("/").filter(Boolean).pop() ?? c;
+
+  /// «+»: chiede la cartella (la finestra parte da quella della scheda attiva); ⌥ apre subito lì.
+  export async function nuovaChiedendo(e?: MouseEvent) {
+    const qui = schede.find((s) => s.id === attiva)?.cartella;
+    if (e?.altKey || !tauri) return nuova(qui);
+    try {
+      const scelta = await invoke<string | null>("scegli_cartella", { titolo: "In quale cartella apro il terminale?", da: qui ?? null });
+      if (scelta) await nuova(scelta);
+    } catch (err) { problema = String(err); }
+    if (attiva !== null) terminali.get(attiva)?.t.focus();
+  }
+
+  export async function nuova(cartella?: string) {
+    problema = null;
+    const dir = cartella ?? schede.find((s) => s.id === attiva)?.cartella;
+    const el = document.createElement("div");
+    el.className = "term";
+    host.appendChild(el);
+    const t = new Terminal({ scrollback: 10000, fontFamily: "Menlo, 'SF Mono', monospace", fontSize: 13, cursorBlink: true, macOptionClickForcesSelection: true, theme: tema() });
+    const fit = new FitAddon();
+    t.loadAddon(fit);
+    t.open(el);
+    mostraSolo(el);
+    fit.fit();
+    const output = new Channel<ArrayBuffer | number[]>();
+    output.onmessage = (b) => t.write(b instanceof ArrayBuffer ? new Uint8Array(b) : Uint8Array.from(b));
+    let id: number, cartellaVera: string;
+    try {
+      ({ id, cartella: cartellaVera } = await invoke<{ id: number; cartella: string }>("term_apri", { cartella: dir ?? null, cols: t.cols, rows: t.rows, output }));
+    } catch (e) {
+      t.dispose(); el.remove();
+      problema = String(e);
+      if (attiva !== null) mostraSolo(terminali.get(attiva)?.el);
+      return;
+    }
+    terminali.set(id, { t, fit, el });
+    // In ordine: un tasto non deve superare quello prima.
+    // ponytail: onBinary (vecchie codifiche del mouse) passa come testo; con byte > 127 servirà un comando a parte.
+    let coda = Promise.resolve();
+    const scrivi = (dati: string) => { coda = coda.then(() => invoke<void>("term_scrivi", { id, dati })).catch((e) => { problema = String(e); }); };
+    t.onData(scrivi);
+    t.onBinary(scrivi);
+    t.onResize(({ cols, rows }) => { invoke("term_ridimensiona", { id, cols, rows }).catch(() => {}); });
+    schede = [...schede, { id, cartella: cartellaVera, nome: nomeDi(cartellaVera), stato: "vivo" }];
+    const giaFinita = statiInAnticipo.get(id);
+    if (giaFinita) { statiInAnticipo.delete(id); applicaStato(id, giaFinita); }
+    attiva = id;
+    t.focus();
+  }
+
+  export async function chiudi(id: number) {
+    const s = schede.find((x) => x.id === id);
+    // ponytail: senza OSC 133 non si sa se un comando sta girando, quindi si chiede sempre con la shell viva.
+    if (s?.stato === "vivo" && !(await chiedi(`Chiudere «${s.nome}»? La shell e i comandi che ci girano verranno terminati.`, "Termina e chiudi"))) return;
+    await invoke("term_chiudi", { id }).catch(() => {});
+    terminali.get(id)?.t.dispose();
+    terminali.get(id)?.el.remove();
+    terminali.delete(id);
+    const i = schede.findIndex((x) => x.id === id);
+    schede = schede.filter((x) => x.id !== id);
+    if (attiva === id) attiva = schede[Math.min(i, schede.length - 1)]?.id ?? null;
+  }
+
+  function applicaStato(id: number, p: { codice: number | null; errore: string | null }) {
+    schede = schede.map((s) => s.id !== id ? s : p.errore !== null
+      ? { ...s, stato: "errore", errore: p.errore }
+      : { ...s, stato: "terminata", codice: p.codice ?? undefined });
+    terminali.get(id)?.t.write(`\r\n\x1b[2m[sessione terminata${p.codice !== null ? ` · codice ${p.codice}` : ""}]\x1b[0m\r\n`);
+  }
+
+  function mostraSolo(el: HTMLDivElement | undefined) {
+    for (const c of host.children) (c as HTMLElement).style.display = c === el ? "block" : "none";
+  }
+
+  // cambio di scheda o di vista: si mostra la scheda attiva e la si adatta allo spazio
+  $effect(() => {
+    const voce = attiva !== null ? terminali.get(attiva) : undefined;
+    if (!voce || !visibile) return;
+    mostraSolo(voce.el);
+    requestAnimationFrame(() => { voce.fit.fit(); voce.t.focus(); });
+  });
+
+  onMount(() => {
+    if (!tauri) return;
+    const osserva = new ResizeObserver(() => { if (attiva !== null && visibile) terminali.get(attiva)?.fit.fit(); });
+    osserva.observe(host);
+    const stato = listen<{ id: number; codice: number | null; errore: string | null }>("terminale-stato", ({ payload: p }) => {
+      if (schede.some((s) => s.id === p.id)) applicaStato(p.id, p);
+      else statiInAnticipo.set(p.id, p);
+    });
+    const uscita = listen("chiusura-richiesta", async () => {
+      const vive = schede.filter((s) => s.stato === "vivo").length;
+      if (await chiedi(`${vive === 1 ? "C'è un terminale aperto" : `Ci sono ${vive} terminali aperti`}: chiudendo Crew Deck verranno terminati.`, "Termina ed esci")) invoke("term_esci");
+    });
+    if (schede.length === 0) nuova();
+    return () => { osserva.disconnect(); stato.then((f) => f()); uscita.then((f) => f()); };
+  });
+</script>
+
+<section class="terminali" class:nascosto={!visibile} aria-label="Terminale">
+  <div class="schede" role="tablist" aria-label="Sessioni del terminale">
+    {#each schede as s (s.id)}
+      <div class="scheda" class:attiva={s.id === attiva} title={s.cartella}>
+        <button role="tab" aria-selected={s.id === attiva} onclick={() => (attiva = s.id)}>
+          <span class="pallino {s.stato}" aria-hidden="true"></span>{s.nome}
+          {#if s.stato === "terminata"}<span class="nota">· codice {s.codice}</span>{/if}
+          {#if s.stato === "errore"}<span class="nota">· disconnessa</span>{/if}
+        </button>
+        <button class="x" aria-label="Chiudi {s.nome}" onclick={() => chiudi(s.id)}>×</button>
+      </div>
+    {/each}
+    <button class="piu" aria-label="Nuova scheda" title="Nuova scheda: scegli la cartella (⌥ clic: stessa cartella)" onclick={(e) => nuovaChiedendo(e)} disabled={!tauri}>+</button>
+  </div>
+  {#if problema}<div class="problema" role="alert">{problema}<button onclick={() => (problema = null)}>Chiudi</button></div>{/if}
+  {#if !tauri}<p class="vuoto">Il terminale funziona solo nell'app (non nell'anteprima del browser).</p>{/if}
+  <div class="host" bind:this={host}></div>
+</section>
+
+<!-- fuori dalla sezione: visibile anche quando il terminale è nascosto (⌘Q dalla Plancia) -->
+<dialog class="domanda" bind:this={finestra} aria-label="Conferma" oncancel={(e) => { e.preventDefault(); rispondi(false); }}>
+  {#if domanda}
+    <p>{domanda.testo}</p>
+    <div class="bottoni">
+      <button class="sec" bind:this={annullaBtn} onclick={() => rispondi(false)}>Annulla</button>
+      <button class="pericolo" onclick={() => rispondi(true)}>{domanda.si}</button>
+    </div>
+  {/if}
+</dialog>
+
+<style>
+  .terminali { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; background: var(--bg); }
+  .nascosto { display: none; }
+  .schede { display: flex; align-items: stretch; gap: 2px; padding: 6px 8px 0; border-bottom: 1px solid var(--bordo); background: var(--pannello); overflow-x: auto; }
+  .scheda { display: flex; align-items: center; border-radius: 6px 6px 0 0; color: var(--testo-2); }
+  .scheda.attiva { background: var(--bg); color: var(--testo); }
+  .scheda button { border: 0; background: transparent; cursor: pointer; padding: 6px 8px; display: flex; align-items: center; gap: 6px; white-space: nowrap; }
+  .scheda .x { padding: 6px 8px 6px 2px; color: var(--testo-3); }
+  .scheda .x:hover { color: var(--testo); }
+  .nota { color: var(--testo-3); font-size: 12px; }
+  .pallino { width: 7px; height: 7px; border-radius: 50%; background: var(--testo-3); }
+  .pallino.vivo { background: oklch(0.72 0.12 150); }
+  .pallino.errore { background: oklch(0.65 0.17 30); }
+  .piu { border: 0; background: transparent; color: var(--testo-2); cursor: pointer; padding: 4px 10px; font-size: 16px; }
+  .piu:hover:enabled { color: var(--testo); }
+  .host { flex: 1; min-height: 0; position: relative; }
+  .host :global(.term) { position: absolute; inset: 6px 4px 4px 10px; }
+  .problema { display: flex; justify-content: space-between; gap: 12px; padding: 8px 12px; background: oklch(0.32 0.06 40); color: var(--testo); }
+  .problema button { border: 1px solid var(--bordo); background: transparent; border-radius: 6px; cursor: pointer; }
+  .vuoto { color: var(--testo-3); padding: 16px; }
+  .domanda::backdrop { background: oklch(0 0 0 / 0.35); }
+  .domanda { max-width: 420px; padding: 16px 18px; border: 1px solid var(--bordo); border-radius: 10px; background: var(--pannello); color: var(--testo); box-shadow: 0 12px 32px oklch(0 0 0 / 0.3); }
+  .domanda p { margin: 0 0 14px; line-height: 1.45; }
+  .bottoni { display: flex; justify-content: flex-end; gap: 8px; }
+  .bottoni button { padding: 6px 12px; border-radius: 6px; cursor: pointer; border: 1px solid var(--bordo); background: transparent; color: var(--testo); }
+  .bottoni .pericolo { background: oklch(0.55 0.17 30); border-color: transparent; color: white; }
+</style>

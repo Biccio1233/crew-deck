@@ -72,7 +72,7 @@ Lo skipper sei tu. Regole in una tabella modificabile, non nel codice.
 
 ### 6.4 Notifiche
 Notifica di sistema quando una sessione passa a 🚩 o a 🏁 dopo più di N minuti di lavoro. Silenziabili per progetto. Suono opzionale (fischio da regata).
-*Stato 0.5:* notifica per domanda, permesso (certo dall'hook; stimato dopo 30 s per Codex e pi, una per turno) e turno finito dopo più di 2 minuti o fermo per errore; niente all'avvio né per sessioni automatiche o chiuse; il clic porta in primo piano Crew Deck. Silenzio per progetto e suono restano da fare.
+*Stato 0.5:* niente notifiche di sistema (su macOS 26 quelle della libreria di Tauri non arrivano a schermo); al loro posto il numero rosso sull'icona del Dock con le sessioni che aspettano una risposta (domanda o permesso), escluse le automatiche e le chiuse. Scelta dell'autore del 26/11. Silenzio per progetto e suono restano da fare.
 
 ### 6.5 Azioni (fatto il 23/11 per macOS)
 - **Apri in <app>**: se la sessione è viva, Crew Deck sa dove gira (processo → app ospite → tty) e porta in primo piano **la scheda esatta**: Ghostty, Terminale e iTerm via AppleScript sul tty; cmux via `select-workspace` + `focus-panel` usando il registro `cmux sessions list` (collegamento esatto per id di sessione). cmux accetta comandi da fuori solo in modalità password (Impostazioni › Automazione; password nel portachiavi, servizio `crew-deck`, account `cmux`); altrimenti porta cmux in primo piano. Altre app (VS Code, app Claude/Codex): attivate.
@@ -146,3 +146,14 @@ crew-deck/
 **Altri agenti** (Gemini CLI, OpenCode, Aider…): un lettore per ciascuno quando qualcuno lo installa, partendo da Gemini. Nessun lettore viene dichiarato pronto senza un collaudo su registri veri.
 
 **Tappe**: 0.5 collaudo + versione di prova per i colleghi · 0.6 torretta, notifiche, impostazioni, hook · 0.7 server remoti · 0.8 Arsenale, Flotta, costi dei compiti affidati · 0.9 esito dei prompt, giornale di bordo, lettore Gemini · 0.10 Carta nautica, Porto servizi, Cassaforte · 1.0 inglese, firma Apple, audit di sicurezza, prova di carico, documentazione, rilascio pubblico.
+
+## 11. Crew Deck 2 — il terminale (02/12/2026)
+
+Crew Deck non è più solo una plancia che guarda gli agenti da fuori: diventa anche il terminale in cui girano, con un editor Markdown affiancato. La specifica di questa parte è in `docs/SPEC-terminale.md` (Fase 0 e Fase 1 nello scope del prossimo rilascio, fasi successive fuori scope).
+
+Cosa cambia rispetto a quanto scritto sopra:
+- **Principio 1** («locale e in sola lettura, non tocca le sessioni»): vale ancora per le sessioni che girano fuori da Crew Deck (altri terminali, app, server). Le sessioni aperte nel terminale di Crew Deck sono sue: le crea, ci scrive su richiesta dell'utente, le termina solo con una scelta esplicita.
+- **Azioni (§6.5)**: per le sessioni del terminale interno «Apri» porta alla scheda giusta senza passare da AppleScript; il Carteggio inserisce il prompt nella sessione con bracketed paste, senza Invio.
+- **Stati (§5)**: per le sessioni interne si aggiungono le fonti certe del terminale (processo vivo, exit code, sequenze OSC 133).
+- **Codice**: `src-tauri/src/pty.rs` (shell in un PTY reale) e `src-tauri/src/documenti.rs` (file Markdown confinati al progetto, salvataggio sicuro) vengono dalla prova tecnica; per ora non sono collegati all'interfaccia.
+- Lo stato del lavoro precedente è conservato nell'etichetta git `v0.4-monitor`.

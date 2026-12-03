@@ -107,6 +107,16 @@ impl Memoria {
     }
 }
 
+/// Numero sul Dock: le sessioni aperte da una persona che aspettano una risposta.
+/// Un permesso stimato conta solo dopo 30 secondi di strumento fermo, come faceva la notifica.
+pub fn in_attesa(viste: &[Vista], ora: i64) -> i64 {
+    viste
+        .iter()
+        .filter(|v| v.calcolo.stato == Stato::Aspetta && !v.automatica && !v.chiusa)
+        .filter(|v| v.calcolo.motivo != Motivo::PermessoStimato || ora - (v.calcolo.da_quando - SOGLIA_PERMESSO_MS) >= PERMESSO_STIMATO_MS)
+        .count() as i64
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -400,5 +410,23 @@ mod tests {
         c.chiusa = true;
         m.passaggi(&[vista("a", Stato::Lavora, Motivo::Pensa, 0, Some(0)), vista("b", Stato::Lavora, Motivo::Pensa, 0, Some(0))], 1);
         assert!(m.passaggi(&[a, c], 6).is_empty());
+    }
+
+    #[test]
+    fn numero_sul_dock_conta_solo_le_attese_umane_aperte() {
+        let attesa = vista("a", Stato::Aspetta, Motivo::Domanda, 1, Some(1));
+        let automatica = Vista { automatica: true, ..vista("b", Stato::Aspetta, Motivo::Domanda, 1, Some(1)) };
+        let chiusa = Vista { chiusa: true, ..vista("c", Stato::Aspetta, Motivo::Permesso, 1, Some(1)) };
+        assert_eq!(in_attesa(&[attesa, automatica, chiusa, lavora(1)], 1), 1);
+        assert_eq!(in_attesa(&[], 1), 0);
+    }
+
+    #[test]
+    fn numero_sul_dock_aspetta_30_secondi_per_i_permessi_stimati() {
+        let t = 1_000_000;
+        // lo strumento parte a t; il motore lo dà in attesa da t + 10 s
+        let stimato = vista("a", Stato::Aspetta, Motivo::PermessoStimato, t + 10_000, Some(t));
+        assert_eq!(in_attesa(std::slice::from_ref(&stimato), t + 29_000), 0);
+        assert_eq!(in_attesa(&[stimato], t + 30_000), 1);
     }
 }

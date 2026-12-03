@@ -215,8 +215,12 @@ pub fn richiesta_crea_cervello() -> String {
 }
 
 /// Finestra di macOS per scegliere (o creare) una cartella. Annulla → Ok(None).
-pub fn scegli_cartella(titolo: &str) -> Result<Option<String>, String> {
-    let script = format!("POSIX path of (choose folder with prompt {})", as_str(titolo));
+/// `da`: cartella da cui parte la finestra (se esiste).
+pub fn scegli_cartella(titolo: &str, da: Option<&str>) -> Result<Option<String>, String> {
+    let partenza = da.filter(|d| std::path::Path::new(d).is_dir())
+        .map(|d| format!(" default location (POSIX file {})", as_str(d)))
+        .unwrap_or_default();
+    let script = format!("POSIX path of (choose folder with prompt {}{partenza})", as_str(titolo));
     match osascript(&script) {
         Ok(p) => Ok(normalizza_cartella(&p)),
         Err(e) if e.contains("-128") => Ok(None),

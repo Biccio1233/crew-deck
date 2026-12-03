@@ -2,13 +2,16 @@
 pub mod adapters;
 pub mod azioni;
 pub mod carteggio;
+pub mod documenti;
 pub mod localizza;
 pub mod engine;
 pub mod model;
+pub mod pty;
 pub mod scanner;
 pub mod riassunti;
 pub mod riservatezza;
 pub mod segnali;
+pub mod terminale;
 
 use scanner::{Scanner, Vista};
 use std::sync::Mutex;
@@ -17,23 +20,6 @@ use tauri::{Emitter, Manager};
 
 pub fn ora_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
-}
-
-/// Titolo e corpo della notifica per un evento; `su_cosa` è il riassunto salvato, se c'è.
-pub fn testo_notifica(e: &segnali::Evento, su_cosa: Option<&str>) -> (String, String) {
-    use segnali::Tipo;
-    let titolo = match e.tipo {
-        Tipo::Domanda | Tipo::Permesso => format!("{} ti aspetta", e.progetto),
-        Tipo::Finito => format!("{} ha finito", e.progetto),
-        Tipo::Errore => format!("{} si è fermata per un errore", e.progetto),
-    };
-    // il motivo di un permesso contiene l'inizio del comando: se parla di password non si mostra
-    let corpo = match su_cosa {
-        _ if riservatezza::sensibile(&e.motivo) => "Chiede il permesso per un comando".into(),
-        Some(s) if !s.is_empty() => format!("{} · {}", e.motivo, s),
-        _ => e.motivo.clone(),
-    };
-    (titolo, corpo)
 }
 
 pub struct Plancia(pub Mutex<Scanner>);
@@ -266,8 +252,8 @@ async fn nuova_sessione(agente: String, cartella: String, testo: String) -> Resu
 
 /// Finestra di macOS per scegliere una cartella (None se annullata).
 #[tauri::command]
-async fn scegli_cartella(titolo: String) -> Result<Option<String>, String> {
-    tauri::async_runtime::spawn_blocking(move || carteggio::scegli_cartella(&titolo)).await.map_err(|e| e.to_string())?
+async fn scegli_cartella(titolo: String, da: Option<String>) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || carteggio::scegli_cartella(&titolo, da.as_deref())).await.map_err(|e| e.to_string())?
 }
 
 /// Riga del cervello centrale da mettere in testa al primo messaggio.
@@ -332,19 +318,19 @@ pub fn run() {
     let home = dirs::home_dir().expect("cartella home non trovata");
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_notification::init())
         .manage(Plancia(Mutex::new(Scanner::new(&home))))
+        .manage(pty::PtyService::default())
         .menu(menu_italiano)
         .setup(|app| {
             // vedetta: ogni 2 secondi rilegge le code dei registri e manda lo stato all'interfaccia
             let handle = app.handle().clone();
             std::thread::spawn(move || {
-                use tauri_plugin_notification::NotificationExt;
                 let mut memoria = segnali::Memoria::default();
                 let dir = cartella_riassunti();
                 let coda = riassunti::Coda::avvia(dir.clone());
                 // a ogni accensione dell'interruttore (anche all'avvio) si accodano le sessioni vive senza riassunto o con uno scaduto
                 let mut era_acceso = false;
+                let mut numero = 0;
                 loop {
                     let mut viste = {
                         let p = handle.state::<Plancia>();
@@ -355,10 +341,6 @@ pub fn run() {
                     con_riassunti(&mut viste, &dir);
                     for e in memoria.passaggi(&viste, ora_ms()) {
                         let v = viste.iter().find(|v| scanner::chiave(v.agente, &v.id) == e.chiave);
-                        if e.notifica {
-                            let (titolo, corpo) = testo_notifica(&e, v.and_then(|v| v.su_cosa.as_deref()));
-                            let _ = handle.notification().builder().title(titolo).body(corpo).show();
-                        }
                         if let Some(v) = v {
                             let attesa = matches!(e.tipo, segnali::Tipo::Domanda | segnali::Tipo::Permesso).then(|| e.motivo.clone());
                             coda.chiedi(lavoro_da(v, attesa));
@@ -372,20 +354,64 @@ pub fn run() {
                         }
                     }
                     era_acceso = acceso;
+                    // numerino rosso sull'icona del Dock (al posto delle notifiche: su macOS 26 non arrivano)
+                    let n = segnali::in_attesa(&viste, ora_ms());
+                    if n != numero {
+                        if let Some(w) = handle.get_webview_window("main") {
+                            let _ = w.set_badge_count((n > 0).then_some(n));
+                        }
+                        numero = n;
+                    }
                     let _ = handle.emit("sessioni", &viste);
                     std::thread::sleep(Duration::from_secs(2));
                 }
             });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![sessioni, apri_sessione, giudica_prompt, riscrivi_prompt, suggerisci_risposta, invia_prompt, nuova_sessione, scegli_cartella, riga_cervello, crea_cervello, chiudi_sessione, stato_cmux, debriefing, hook_attese, attiva_hook_attese, imposta_riassunti])
-        .run(tauri::generate_context!())
-        .expect("errore all'avvio di Crew Deck");
+        .invoke_handler(tauri::generate_handler![sessioni, apri_sessione, giudica_prompt, riscrivi_prompt, suggerisci_risposta, invia_prompt, nuova_sessione, scegli_cartella, riga_cervello, crea_cervello, chiudi_sessione, stato_cmux, debriefing, hook_attese, attiva_hook_attese, imposta_riassunti,
+            terminale::term_apri, terminale::term_scrivi, terminale::term_ridimensiona, terminale::term_chiudi, terminale::term_elenco, terminale::term_esci])
+        .on_menu_event(|app, event| {
+            if event.id() == "esci" {
+                esci_o_chiedi(app);
+            }
+        })
+        .on_window_event(|window, event| {
+            // Con shell vive la finestra non si chiude da sola: chiede l'interfaccia, che poi chiama term_esci.
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if window.state::<pty::PtyService>().vive() > 0 {
+                    api.prevent_close();
+                    let _ = window.emit("chiusura-richiesta", ());
+                }
+            }
+        })
+        .build(tauri::generate_context!())
+        .expect("errore all'avvio di Crew Deck")
+        .run(|app, event| {
+            match event {
+                // uscita chiesta dal sistema (code None): con shell vive si chiede prima all'interfaccia;
+                // term_esci esce con code Some(0) e non viene fermato
+                tauri::RunEvent::ExitRequested { code: None, api, .. } if app.state::<pty::PtyService>().vive() > 0 => {
+                    api.prevent_exit();
+                    let _ = app.emit("chiusura-richiesta", ());
+                }
+                tauri::RunEvent::Exit => app.state::<pty::PtyService>().kill_tutte(),
+                _ => {}
+            }
+        });
+}
+
+/// ⌘Q e «Esci da Crew Deck»: senza shell vive esce subito, altrimenti chiede all'interfaccia (che poi chiama term_esci).
+fn esci_o_chiedi(app: &tauri::AppHandle) {
+    if app.state::<pty::PtyService>().vive() > 0 {
+        let _ = app.emit("chiusura-richiesta", ());
+    } else {
+        app.exit(0);
+    }
 }
 
 /// Menu dell'app in italiano: quello predefinito di Tauri è in inglese. Modifica serve anche a ⌘C/⌘V nei campi.
 fn menu_italiano<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> tauri::Result<tauri::menu::Menu<R>> {
-    use tauri::menu::{AboutMetadata, Menu, PredefinedMenuItem as P, Submenu};
+    use tauri::menu::{AboutMetadata, Menu, MenuItem, PredefinedMenuItem as P, Submenu};
     let sep = || P::separator(app);
     let app_menu = Submenu::with_items(app, "Crew Deck", true, &[
         &P::about(app, Some("Informazioni su Crew Deck"), Some(AboutMetadata::default()))?,
@@ -396,7 +422,8 @@ fn menu_italiano<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> tauri::Result<
         &P::hide_others(app, Some("Nascondi altre"))?,
         &P::show_all(app, Some("Mostra tutte"))?,
         &sep()?,
-        &P::quit(app, Some("Esci da Crew Deck"))?,
+        // non la voce standard di macOS: quella esce senza chiedere e termina le shell vive
+        &MenuItem::with_id(app, "esci", "Esci da Crew Deck", true, Some("CmdOrCtrl+Q"))?,
     ])?;
     let modifica = Submenu::with_items(app, "Modifica", true, &[
         &P::undo(app, Some("Annulla"))?,
@@ -418,28 +445,8 @@ fn menu_italiano<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> tauri::Result<
 }
 
 #[cfg(test)]
-mod prova_notifiche {
+mod prova_riservatezza {
     use super::*;
-    use segnali::{Evento, Tipo};
-
-    fn evento() -> Evento {
-        Evento { chiave: "k".into(), tipo: Tipo::Domanda, progetto: "crew-deck".into(), motivo: "Ti fa una domanda".into(), notifica: true }
-    }
-
-    #[test]
-    fn testo_notifica_domanda() {
-        let (t, c) = testo_notifica(&evento(), Some("Crew Deck — segnali"));
-        assert_eq!(t, "crew-deck ti aspetta");
-        assert_eq!(c, "Ti fa una domanda · Crew Deck — segnali");
-    }
-
-    #[test]
-    fn testo_notifica_comando_sensibile_resta_generico() {
-        let e = Evento { tipo: Tipo::Permesso, motivo: "Chiede il permesso: Esegue: export DB_PASSWORD=x".into(), ..evento() };
-        let (t, c) = testo_notifica(&e, Some("Crew Deck — deploy"));
-        assert_eq!(t, "crew-deck ti aspetta");
-        assert_eq!(c, "Chiede il permesso per un comando");
-    }
 
     #[test]
     fn comando_lungo_con_password_dopo_il_taglio_resta_nascosto() {
@@ -447,18 +454,10 @@ mod prova_notifiche {
         let comando = format!("mysql -u admin -pS3greto!Valore123 -h db.interno --database ordini --execute 'select 1' # password del db{}", " ".repeat(100));
         let etichetta = model::azione_strumento("Bash", &serde_json::json!({ "command": comando }));
         assert!(!etichetta.contains("S3greto"), "{etichetta}");
-        let e = Evento { tipo: Tipo::Permesso, motivo: format!("Chiede il permesso: {etichetta}"), ..evento() };
-        assert_eq!(testo_notifica(&e, None).1, "Chiede il permesso per un comando");
-        // e verso Haiku: il motivo dell'attesa è sensibile, il riassunto si salta
-        assert!(riservatezza::sensibile(&e.motivo));
+        // verso Haiku: il motivo dell'attesa è sensibile, il riassunto si salta
+        assert!(riservatezza::sensibile(&format!("Chiede il permesso: {etichetta}")));
         // stessa regola per l'etichetta di Codex, costruita a parte
         assert!(model::corto_riservato(&comando, 60).contains("credenziali"));
-    }
-
-    #[test]
-    fn testo_notifica_senza_riassunto() {
-        let (_, c) = testo_notifica(&evento(), None);
-        assert_eq!(c, "Ti fa una domanda");
     }
 }
 

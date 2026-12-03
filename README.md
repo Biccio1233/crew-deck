@@ -14,18 +14,13 @@ Crew Deck reads the session logs that Claude Code, Codex and pi already write on
 
 Each agent gets a crew role from what it is doing right now: *Tactician* (planning), *Navigator* (web research), *Bowman* (exploring code), *Grinder* (editing files), *Trimmer* (running commands), *Helmsman* (coordinating sub-agents).
 
-## Notifications and the one-line summary
-Crew Deck sends a macOS notification when a session needs you or finishes something long, and clicking it brings Crew Deck to the front:
-- a question from the agent, always;
-- a permission request: certain ones (from the optional Claude Code hook) at most once per session per turn; for Codex and pi the request is only estimated, so it notifies after 30 seconds of standing still, at most once per turn;
-- a turn that finished after more than 2 minutes, or stopped for a service error.
-
-There is no notification at app start, and none for automatic or closed sessions. Short turns stay quiet.
+## Dock badge and the one-line summary
+The Crew Deck icon in the Dock shows a red number: how many sessions are waiting for you (a question from the agent or a permission request). Automatic and closed sessions are not counted. Crew Deck sends no system notifications: on recent macOS versions they did not reach the screen reliably, and the badge is quieter.
 
 Each row also shows *su cosa* (what the session is about, up to 8 words) and *esito* (the outcome, or what it is waiting for, up to 12 words). With the **Riassunti automatici** switch on, these lines are written by Claude Haiku through your own `claude` CLI, incrementally: the previous summary plus the last request and the end of the last agent reply. Summaries are stored in `~/.crew-deck/riassunti/`. With the switch off, the row falls back to the session title or the last request.
 
 ## Status
-Early development, test version 0.5: readers for Claude Code, Codex and pi, state engine, live board, notifications, per-row summaries, and the prompt tools (check, rewrite, suggested replies). See [SPEC.md](SPEC.md) (Italian) for the full plan: tower overlay, actions, project-brain health, MCP/CLI harbour and key vault.
+Early development, test version 0.5: readers for Claude Code, Codex and pi, state engine, live board, Dock badge, per-row summaries, and the prompt tools (check, rewrite, suggested replies). See [SPEC.md](SPEC.md) (Italian) for the full plan: tower overlay, actions, project-brain health, MCP/CLI harbour and key vault.
 
 ## Privacy
 Reading your sessions is local and read-only. Text leaves your machine only in these cases:
@@ -36,7 +31,7 @@ Reading your sessions is local and read-only. Text leaves your machine only in t
 | **Prompt check («Jev»)** | your prompt and the agent's last message, to TypeSafe (`api.typesafe.ai`); emails, API keys, IBANs, tax codes, phone numbers, file paths and links are replaced first | only if you put your own TypeSafe key in the macOS Keychain; without it the check is off |
 | **Rifinisci, Approfondisci, Cosa rispondere** | your prompt and the end of the agent's reply, to Claude Sonnet via your own `claude -p` | only when you click the button |
 
-Text that mentions passwords or credentials (password, PIN, PUK, OTP, private key, seed phrase and similar words) is never sent: not to Jev, not to the summaries, not by the three buttons (they answer «Non inviato» instead). A notification for a command that mentions them shows only «Chiede il permesso per un comando». Nothing else touches the network.
+Text that mentions passwords or credentials (password, PIN, PUK, OTP, private key, seed phrase and similar words) is never sent: not to Jev, not to the summaries, not by the three buttons (they answer «Non inviato» instead). Nothing else touches the network.
 
 ## Supported agents
 | Agent | Log location |
