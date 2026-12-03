@@ -370,6 +370,11 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![sessioni, apri_sessione, giudica_prompt, riscrivi_prompt, suggerisci_risposta, invia_prompt, nuova_sessione, scegli_cartella, riga_cervello, crea_cervello, chiudi_sessione, stato_cmux, debriefing, hook_attese, attiva_hook_attese, imposta_riassunti,
             terminale::term_apri, terminale::term_scrivi, terminale::term_ridimensiona, terminale::term_chiudi, terminale::term_elenco, terminale::term_esci])
+        .on_menu_event(|app, event| {
+            if event.id() == "esci" {
+                esci_o_chiedi(app);
+            }
+        })
         .on_window_event(|window, event| {
             // Con shell vive la finestra non si chiude da sola: chiede l'interfaccia, che poi chiama term_esci.
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
@@ -382,15 +387,31 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("errore all'avvio di Crew Deck")
         .run(|app, event| {
-            if let tauri::RunEvent::Exit = event {
-                app.state::<pty::PtyService>().kill_tutte();
+            match event {
+                // uscita chiesta dal sistema (code None): con shell vive si chiede prima all'interfaccia;
+                // term_esci esce con code Some(0) e non viene fermato
+                tauri::RunEvent::ExitRequested { code: None, api, .. } if app.state::<pty::PtyService>().vive() > 0 => {
+                    api.prevent_exit();
+                    let _ = app.emit("chiusura-richiesta", ());
+                }
+                tauri::RunEvent::Exit => app.state::<pty::PtyService>().kill_tutte(),
+                _ => {}
             }
         });
 }
 
+/// ⌘Q e «Esci da Crew Deck»: senza shell vive esce subito, altrimenti chiede all'interfaccia (che poi chiama term_esci).
+fn esci_o_chiedi(app: &tauri::AppHandle) {
+    if app.state::<pty::PtyService>().vive() > 0 {
+        let _ = app.emit("chiusura-richiesta", ());
+    } else {
+        app.exit(0);
+    }
+}
+
 /// Menu dell'app in italiano: quello predefinito di Tauri è in inglese. Modifica serve anche a ⌘C/⌘V nei campi.
 fn menu_italiano<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> tauri::Result<tauri::menu::Menu<R>> {
-    use tauri::menu::{AboutMetadata, Menu, PredefinedMenuItem as P, Submenu};
+    use tauri::menu::{AboutMetadata, Menu, MenuItem, PredefinedMenuItem as P, Submenu};
     let sep = || P::separator(app);
     let app_menu = Submenu::with_items(app, "Crew Deck", true, &[
         &P::about(app, Some("Informazioni su Crew Deck"), Some(AboutMetadata::default()))?,
@@ -401,7 +422,8 @@ fn menu_italiano<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> tauri::Result<
         &P::hide_others(app, Some("Nascondi altre"))?,
         &P::show_all(app, Some("Mostra tutte"))?,
         &sep()?,
-        &P::quit(app, Some("Esci da Crew Deck"))?,
+        // non la voce standard di macOS: quella esce senza chiedere e termina le shell vive
+        &MenuItem::with_id(app, "esci", "Esci da Crew Deck", true, Some("CmdOrCtrl+Q"))?,
     ])?;
     let modifica = Submenu::with_items(app, "Modifica", true, &[
         &P::undo(app, Some("Annulla"))?,
