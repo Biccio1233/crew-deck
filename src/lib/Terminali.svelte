@@ -2,7 +2,11 @@
   export type Scheda = {
     id: number; cartella: string; nome: string;
     stato: "vivo" | "terminata" | "errore"; codice?: number; errore?: string;
+    // titolo annunciato dal terminale (es. un server via ssh) e programma in primo piano
+    titolo?: string; programma?: string;
   };
+  /// Etichetta della scheda, come in cmux: il titolo se c'è, poi il programma in primo piano, poi la cartella.
+  export const etichetta = (s: Scheda) => s.titolo || s.programma || s.nome;
 </script>
 
 <script lang="ts">
@@ -92,6 +96,11 @@
     const scrivi = (dati: string) => { coda = coda.then(() => invoke<void>("term_scrivi", { id, dati })).catch((e) => { problema = String(e); }); };
     t.onData(scrivi);
     t.onBinary(scrivi);
+    // con il titolo si legge subito anche il programma: un titolo mandato appena parte ssh non va perso al giro dopo
+    t.onTitleChange(async (titolo) => {
+      const p = (await invoke<string | null>("term_primo_piano", { id }).catch(() => null)) ?? undefined;
+      schede = schede.map((s) => (s.id === id ? { ...s, titolo: titolo.trim() || undefined, programma: p } : s));
+    });
     t.onResize(({ cols, rows }) => { invoke("term_ridimensiona", { id, cols, rows }).catch(() => {}); });
     schede = [...schede, { id, cartella: cartellaVera, nome: nomeDi(cartellaVera), stato: "vivo" }];
     const giaFinita = statiInAnticipo.get(id);
@@ -103,7 +112,7 @@
   export async function chiudi(id: number) {
     const s = schede.find((x) => x.id === id);
     // ponytail: senza OSC 133 non si sa se un comando sta girando, quindi si chiede sempre con la shell viva.
-    if (s?.stato === "vivo" && !(await chiedi(`Chiudere «${s.nome}»? La shell e i comandi che ci girano verranno terminati.`, "Termina e chiudi"))) return;
+    if (s?.stato === "vivo" && !(await chiedi(`Chiudere «${etichetta(s)}»? La shell e i comandi che ci girano verranno terminati.`, "Termina e chiudi"))) return;
     await invoke("term_chiudi", { id }).catch(() => {});
     terminali.get(id)?.t.dispose();
     terminali.get(id)?.el.remove();
@@ -144,8 +153,16 @@
       const vive = schede.filter((s) => s.stato === "vivo").length;
       if (await chiedi(`${vive === 1 ? "C'è un terminale aperto" : `Ci sono ${vive} terminali aperti`}: chiudendo Crew Deck verranno terminati.`, "Termina ed esci")) invoke("term_esci");
     });
+    // programma in primo piano: quando cambia (si entra o si esce da ssh) il vecchio titolo non vale più
+    const guarda = setInterval(async () => {
+      for (const s of schede.filter((x) => x.stato === "vivo")) {
+        const p = (await invoke<string | null>("term_primo_piano", { id: s.id }).catch(() => null)) ?? undefined;
+        // il titolo vale finché non si torna al prompt (o si parte dal prompt): da un programma all'altro resta
+        if (p !== s.programma) schede = schede.map((x) => (x.id === s.id ? { ...x, programma: p, titolo: p && x.programma ? x.titolo : undefined } : x));
+      }
+    }, 1500);
     if (schede.length === 0) nuova();
-    return () => { osserva.disconnect(); stato.then((f) => f()); uscita.then((f) => f()); };
+    return () => { clearInterval(guarda); osserva.disconnect(); stato.then((f) => f()); uscita.then((f) => f()); };
   });
 </script>
 
@@ -154,11 +171,11 @@
     {#each schede as s (s.id)}
       <div class="scheda" class:attiva={s.id === attiva} title={s.cartella}>
         <button role="tab" aria-selected={s.id === attiva} onclick={() => (attiva = s.id)}>
-          <span class="pallino {s.stato}" aria-hidden="true"></span>{s.nome}
+          <span class="pallino {s.stato}" aria-hidden="true"></span>{etichetta(s)}
           {#if s.stato === "terminata"}<span class="nota">· codice {s.codice}</span>{/if}
           {#if s.stato === "errore"}<span class="nota">· disconnessa</span>{/if}
         </button>
-        <button class="x" aria-label="Chiudi {s.nome}" onclick={() => chiudi(s.id)}>×</button>
+        <button class="x" aria-label="Chiudi {etichetta(s)}" onclick={() => chiudi(s.id)}>×</button>
       </div>
     {/each}
     <button class="piu" aria-label="Nuova scheda" title="Nuova scheda: scegli la cartella (⌥ clic: stessa cartella)" onclick={(e) => nuovaChiedendo(e)} disabled={!tauri}>+</button>

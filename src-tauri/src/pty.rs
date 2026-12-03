@@ -232,6 +232,14 @@ impl PtyService {
         Some(Fine { gruppo, shell, morta })
     }
 
+    /// Gruppo del programma in primo piano, se non è la shell (ssh, claude, top…): serve all'etichetta della scheda.
+    pub fn primo_piano(&self, id: u64) -> Option<libc::pid_t> {
+        let sessioni = blocca(&self.sessioni);
+        let s = sessioni.get(&id)?;
+        let g = s.master.process_group_leader().filter(|g| *g > 1)?;
+        (Some(g as u32) != s.shell).then_some(g)
+    }
+
     pub fn vive(&self) -> usize {
         self.elenco().iter().filter(|i| i.stato == Stato::InEsecuzione).count()
     }
@@ -415,6 +423,26 @@ mod tests {
         let limite = Instant::now() + GRAZIA + Duration::from_secs(3);
         while unsafe { libc::kill(pid, 0) } == 0 && Instant::now() < limite { std::thread::sleep(Duration::from_millis(50)); }
         assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "il programma che ignora SIGHUP è ancora vivo");
+    }
+
+    #[test]
+    fn the_foreground_program_is_seen_only_while_it_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = PtyService::default();
+        let (id, rx) = apri(&t, dir.path());
+        let mut buf = Vec::new();
+        t.write(id, b"echo PRONTO_$((2+2))\r").unwrap();
+        aspetta(&rx, b"PRONTO_4", &mut buf);
+        assert_eq!(t.primo_piano(id), None, "al prompt la shell è in primo piano");
+        t.write(id, b"sleep 30\r").unwrap();
+        let limite = Instant::now() + Duration::from_secs(5);
+        while t.primo_piano(id).is_none() && Instant::now() < limite { std::thread::sleep(Duration::from_millis(50)); }
+        assert!(t.primo_piano(id).is_some(), "sleep non risulta in primo piano");
+        t.write(id, b"\x03").unwrap();
+        let limite = Instant::now() + Duration::from_secs(5);
+        while t.primo_piano(id).is_some() && Instant::now() < limite { std::thread::sleep(Duration::from_millis(50)); }
+        assert_eq!(t.primo_piano(id), None, "dopo Ctrl+C torna la shell");
+        t.kill(id);
     }
 
     #[test]

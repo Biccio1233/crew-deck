@@ -61,6 +61,26 @@ pub fn term_chiudi(pty: State<PtyService>, id: u64) {
     pty.kill(id);
 }
 
+/// Il programma in primo piano nella scheda (es. «ssh tessa»), o nulla se c'è la shell al prompt.
+#[tauri::command]
+pub async fn term_primo_piano(pty: State<'_, PtyService>, id: u64) -> Result<Option<String>, String> {
+    let Some(g) = pty.primo_piano(id) else { return Ok(None) };
+    // ponytail: `ps` invece di sysctl KERN_PROCARGS2; si chiama ogni secondo e mezzo solo per le schede vive
+    let uscita = tauri::async_runtime::spawn_blocking(move || std::process::Command::new("/bin/ps").args(["-o", "args=", "-p", &g.to_string()]).output())
+        .await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
+    Ok(nome_programma(&String::from_utf8_lossy(&uscita.stdout)))
+}
+
+/// «/usr/bin/ssh tessa» → «ssh tessa»; taglia le righe troppo lunghe per un'etichetta.
+fn nome_programma(args: &str) -> Option<String> {
+    let args = args.trim();
+    let (primo, resto) = args.split_once(' ').unwrap_or((args, ""));
+    let nome = primo.rsplit('/').next().unwrap_or(primo).trim_start_matches('-');
+    if nome.is_empty() { return None; }
+    let tutto = if resto.is_empty() { nome.to_string() } else { format!("{nome} {}", resto.trim()) };
+    Some(if tutto.chars().count() > 32 { format!("{}…", tutto.chars().take(31).collect::<String>()) } else { tutto })
+}
+
 #[tauri::command]
 pub fn term_elenco(pty: State<PtyService>) -> Vec<Info> {
     pty.elenco()
@@ -75,7 +95,17 @@ pub fn term_esci(app: AppHandle, pty: State<PtyService>) {
 
 #[cfg(test)]
 mod tests {
-    use super::cartella_di_partenza;
+    use super::{cartella_di_partenza, nome_programma};
+
+    #[test]
+    fn il_nome_del_programma_e_corto_e_senza_percorso() {
+        assert_eq!(nome_programma("/usr/bin/ssh tessa\n").as_deref(), Some("ssh tessa"));
+        assert_eq!(nome_programma("top").as_deref(), Some("top"));
+        assert_eq!(nome_programma("").as_deref(), None);
+        let lungo = nome_programma("python3 -c 'una riga molto lunga che non entra'").unwrap();
+        assert_eq!(lungo.chars().count(), 32);
+        assert!(lungo.ends_with('…'));
+    }
 
     #[test]
     fn senza_cartella_parte_dalla_home_vera() {
