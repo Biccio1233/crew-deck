@@ -51,6 +51,17 @@
   };
   const nomeDi = (c: string) => c.split("/").filter(Boolean).pop() ?? c;
 
+  /// «+»: chiede la cartella (la finestra parte da quella della scheda attiva); ⌥ apre subito lì.
+  export async function nuovaChiedendo(e?: MouseEvent) {
+    const qui = schede.find((s) => s.id === attiva)?.cartella;
+    if (e?.altKey || !tauri) return nuova(qui);
+    try {
+      const scelta = await invoke<string | null>("scegli_cartella", { titolo: "In quale cartella apro il terminale?", da: qui ?? null });
+      if (scelta) await nuova(scelta);
+    } catch (err) { problema = String(err); }
+    if (attiva !== null) terminali.get(attiva)?.t.focus();
+  }
+
   export async function nuova(cartella?: string) {
     problema = null;
     const dir = cartella ?? schede.find((s) => s.id === attiva)?.cartella;
@@ -150,7 +161,7 @@
         <button class="x" aria-label="Chiudi {s.nome}" onclick={() => chiudi(s.id)}>×</button>
       </div>
     {/each}
-    <button class="piu" aria-label="Nuova scheda" title="Nuova scheda nella cartella di quella attiva" onclick={() => nuova()} disabled={!tauri}>+</button>
+    <button class="piu" aria-label="Nuova scheda" title="Nuova scheda: scegli la cartella (⌥ clic: stessa cartella)" onclick={(e) => nuovaChiedendo(e)} disabled={!tauri}>+</button>
   </div>
   {#if problema}<div class="problema" role="alert">{problema}<button onclick={() => (problema = null)}>Chiudi</button></div>{/if}
   {#if !tauri}<p class="vuoto">Il terminale funziona solo nell'app (non nell'anteprima del browser).</p>{/if}

@@ -217,7 +217,7 @@
 
   <div class="corpo">
   <aside class="equipaggio" aria-label="Equipaggio">
-    <div class="titolo-lato">Terminale<button class="piu-lato" title="Nuova scheda" aria-label="Nuova scheda del terminale" onclick={() => { vista = "terminale"; terminali?.nuova(); }}>+</button></div>
+    <div class="titolo-lato">Terminale<button class="piu-lato" title="Nuova scheda: scegli la cartella (⌥ clic: stessa cartella)" aria-label="Nuova scheda del terminale" onclick={(e) => { vista = "terminale"; terminali?.nuovaChiedendo(e); }}>+</button></div>
     <ul>
       {#each schede as t (t.id)}
         <li><button class="voce" aria-current={vista === "terminale" && t.id === schedaAttiva} title={t.cartella} onclick={() => { schedaAttiva = t.id; vista = "terminale"; }}>

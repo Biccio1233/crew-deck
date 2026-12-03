@@ -252,8 +252,8 @@ async fn nuova_sessione(agente: String, cartella: String, testo: String) -> Resu
 
 /// Finestra di macOS per scegliere una cartella (None se annullata).
 #[tauri::command]
-async fn scegli_cartella(titolo: String) -> Result<Option<String>, String> {
-    tauri::async_runtime::spawn_blocking(move || carteggio::scegli_cartella(&titolo)).await.map_err(|e| e.to_string())?
+async fn scegli_cartella(titolo: String, da: Option<String>) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || carteggio::scegli_cartella(&titolo, da.as_deref())).await.map_err(|e| e.to_string())?
 }
 
 /// Riga del cervello centrale da mettere in testa al primo messaggio.
