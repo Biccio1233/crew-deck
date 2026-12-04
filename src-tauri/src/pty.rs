@@ -43,6 +43,8 @@ pub struct Info {
     pub id: u64,
     pub cartella: PathBuf,
     pub stato: Stato,
+    /// terminale della scheda (es. «/dev/ttys012»): collega un agente della Plancia alla sua scheda
+    pub tty: Option<String>,
 }
 
 struct Sessione {
@@ -51,6 +53,7 @@ struct Sessione {
     // ponytail: la coda non ha limite; un programma che non legge mai la fa crescere finché la scheda resta aperta.
     input: mpsc::Sender<Vec<u8>>,
     shell: Option<u32>,
+    tty: Option<String>,
     // vera appena `wait` ritorna: da lì il PID della shell può essere riusato e non si segnala più
     morta: Arc<AtomicBool>,
     cartella: PathBuf,
@@ -114,6 +117,7 @@ impl PtyService {
         let mut child = pair.slave.spawn_command(command)?;
         drop(pair.slave);
 
+        let tty = pair.master.tty_name().map(|p| p.to_string_lossy().into_owned());
         let id = self.prossimo.fetch_add(1, Ordering::Relaxed) + 1;
         let shell = child.process_id();
         let stato = Arc::new(Mutex::new(Stato::InEsecuzione));
@@ -132,6 +136,7 @@ impl PtyService {
             master: pair.master,
             input,
             shell,
+            tty,
             morta: morta.clone(),
             cartella: config.working_directory,
             stato: stato.clone(),
@@ -232,6 +237,14 @@ impl PtyService {
         Some(Fine { gruppo, shell, morta })
     }
 
+    /// Gruppo del programma in primo piano, se non è la shell (ssh, claude, top…): serve all'etichetta della scheda.
+    pub fn primo_piano(&self, id: u64) -> Option<libc::pid_t> {
+        let sessioni = blocca(&self.sessioni);
+        let s = sessioni.get(&id)?;
+        let g = s.master.process_group_leader().filter(|g| *g > 1)?;
+        (Some(g as u32) != s.shell).then_some(g)
+    }
+
     pub fn vive(&self) -> usize {
         self.elenco().iter().filter(|i| i.stato == Stato::InEsecuzione).count()
     }
@@ -239,7 +252,7 @@ impl PtyService {
     pub fn elenco(&self) -> Vec<Info> {
         let mut v: Vec<Info> = blocca(&self.sessioni)
             .iter()
-            .map(|(id, s)| Info { id: *id, cartella: s.cartella.clone(), stato: blocca(&s.stato).clone() })
+            .map(|(id, s)| Info { id: *id, cartella: s.cartella.clone(), stato: blocca(&s.stato).clone(), tty: s.tty.clone() })
             .collect();
         v.sort_by_key(|i| i.id);
         v
@@ -415,6 +428,40 @@ mod tests {
         let limite = Instant::now() + GRAZIA + Duration::from_secs(3);
         while unsafe { libc::kill(pid, 0) } == 0 && Instant::now() < limite { std::thread::sleep(Duration::from_millis(50)); }
         assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "il programma che ignora SIGHUP è ancora vivo");
+    }
+
+    #[test]
+    fn each_tab_has_its_own_tty() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = PtyService::default();
+        let (a, _ra) = apri(&t, dir.path());
+        let (b, _rb) = apri(&t, dir.path());
+        let e = t.elenco();
+        let (ta, tb) = (e[0].tty.clone().unwrap(), e[1].tty.clone().unwrap());
+        assert!(ta.starts_with("/dev/tty") && tb.starts_with("/dev/tty"), "{ta} {tb}");
+        assert_ne!(ta, tb);
+        t.kill(a);
+        t.kill(b);
+    }
+
+    #[test]
+    fn the_foreground_program_is_seen_only_while_it_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = PtyService::default();
+        let (id, rx) = apri(&t, dir.path());
+        let mut buf = Vec::new();
+        t.write(id, b"echo PRONTO_$((2+2))\r").unwrap();
+        aspetta(&rx, b"PRONTO_4", &mut buf);
+        assert_eq!(t.primo_piano(id), None, "al prompt la shell è in primo piano");
+        t.write(id, b"sleep 30\r").unwrap();
+        let limite = Instant::now() + Duration::from_secs(5);
+        while t.primo_piano(id).is_none() && Instant::now() < limite { std::thread::sleep(Duration::from_millis(50)); }
+        assert!(t.primo_piano(id).is_some(), "sleep non risulta in primo piano");
+        t.write(id, b"\x03").unwrap();
+        let limite = Instant::now() + Duration::from_secs(5);
+        while t.primo_piano(id).is_some() && Instant::now() < limite { std::thread::sleep(Duration::from_millis(50)); }
+        assert_eq!(t.primo_piano(id), None, "dopo Ctrl+C torna la shell");
+        t.kill(id);
     }
 
     #[test]

@@ -2,7 +2,18 @@
   export type Scheda = {
     id: number; cartella: string; nome: string;
     stato: "vivo" | "terminata" | "errore"; codice?: number; errore?: string;
+    // titolo annunciato dal terminale (es. un server via ssh) e programma in primo piano
+    titolo?: string; programma?: string;
+    // terminale della scheda (collega l'agente della Plancia) e agente avviato dal «+»
+    tty?: string; agente?: "claude" | "codex";
+    // quando è nata (ms) e, se riprende una conversazione, quale («agente:id»)
+    nata: number; sessione?: string;
   };
+  /// Sezione = cartella del progetto, senza «/» finale.
+  export const sezioneDi = (c: string) => c.replace(/\/+$/, "") || "/";
+  export type Scelta = { etichetta: string; valore: string; tipo?: "pri" | "sec" | "pericolo" };
+  /// Etichetta della scheda, come in cmux: il titolo se c'è, poi il programma in primo piano, poi la cartella.
+  export const etichetta = (s: Scheda) => s.titolo || s.programma || s.nome;
 </script>
 
 <script lang="ts">
@@ -15,24 +26,30 @@
   import { FitAddon } from "@xterm/addon-fit";
   import "@xterm/xterm/css/xterm.css";
 
-  let { schede = $bindable<Scheda[]>([]), attiva = $bindable<number | null>(null), visibile = true } = $props();
+  // sezione: in alto solo le schede di quella cartella (null = tutte)
+  let { schede = $bindable<Scheda[]>([]), attiva = $bindable<number | null>(null), visibile = true, sezione = null as string | null } = $props();
+  const inVista = $derived(sezione === null ? schede : schede.filter((s) => sezioneDi(s.cartella) === sezione));
 
   let host: HTMLDivElement;
   let problema = $state<string | null>(null);
   // Conferma dentro l'app: window.confirm nel webview di Tauri non mostra nulla e risponde sempre «no».
   // <dialog> con showModal(): il resto della pagina diventa inerte, Tab resta dentro, Esc annulla.
-  let domanda = $state<{ testo: string; si: string; risolvi: (ok: boolean) => void; prima: Element | null } | null>(null);
+  let domanda = $state<{ testo: string; scelte: Scelta[]; risolvi: (v: string | null) => void; prima: Element | null } | null>(null);
   let finestra = $state<HTMLDialogElement>();
   let annullaBtn = $state<HTMLButtonElement>();
-  function chiedi(testo: string, si: string): Promise<boolean> {
-    domanda?.risolvi(false);
-    return new Promise((risolvi) => { domanda = { testo, si, risolvi, prima: domanda?.prima ?? document.activeElement }; });
+  /// Domanda con più scelte; «Annulla» (o Esc) risponde null.
+  export function scegli(testo: string, scelte: Scelta[]): Promise<string | null> {
+    domanda?.risolvi(null);
+    return new Promise((risolvi) => { domanda = { testo, scelte, risolvi, prima: domanda?.prima ?? document.activeElement }; });
   }
-  function rispondi(ok: boolean) {
+  async function chiedi(testo: string, si: string): Promise<boolean> {
+    return (await scegli(testo, [{ etichetta: si, valore: "si", tipo: "pericolo" }])) === "si";
+  }
+  function rispondi(v: string | null) {
     const d = domanda;
     domanda = null;
     finestra?.close();
-    d?.risolvi(ok);
+    d?.risolvi(v);
     // il focus torna dov'era (il terminale, o un controllo di un'altra vista)
     if (d?.prima instanceof HTMLElement && d.prima.isConnected) d.prima.focus();
   }
@@ -51,18 +68,26 @@
   };
   const nomeDi = (c: string) => c.split("/").filter(Boolean).pop() ?? c;
 
-  /// «+»: chiede la cartella (la finestra parte da quella della scheda attiva); ⌥ apre subito lì.
+  /// «+»: chiede la cartella (la finestra parte da quella della scheda attiva) e cosa avviare; ⌥ = solo terminale qui.
   export async function nuovaChiedendo(e?: MouseEvent) {
     const qui = schede.find((s) => s.id === attiva)?.cartella;
     if (e?.altKey || !tauri) return nuova(qui);
     try {
-      const scelta = await invoke<string | null>("scegli_cartella", { titolo: "In quale cartella apro il terminale?", da: qui ?? null });
-      if (scelta) await nuova(scelta);
+      const scelta = await invoke<string | null>("scegli_cartella", { titolo: "In quale cartella lavora il nuovo agente?", da: qui ?? null });
+      if (scelta) {
+        const cosa = await scegli(`Cosa avvio in «${nomeDi(scelta)}»?`, [
+          { etichetta: "Solo terminale", valore: "shell", tipo: "sec" },
+          { etichetta: "Codex", valore: "codex" },
+          { etichetta: "Claude", valore: "claude" },
+        ]);
+        if (cosa) await nuova(scelta, cosa === "shell" ? undefined : cosa);
+      }
     } catch (err) { problema = String(err); }
     if (attiva !== null) terminali.get(attiva)?.t.focus();
   }
 
-  export async function nuova(cartella?: string) {
+  /// `avvio`: «claude», «codex» o «riprendi:<agente>:<id>» (controllato dal backend).
+  export async function nuova(cartella?: string, avvio?: string, sessione?: string) {
     problema = null;
     const dir = cartella ?? schede.find((s) => s.id === attiva)?.cartella;
     const el = document.createElement("div");
@@ -75,10 +100,12 @@
     mostraSolo(el);
     fit.fit();
     const output = new Channel<ArrayBuffer | number[]>();
-    output.onmessage = (b) => t.write(b instanceof ArrayBuffer ? new Uint8Array(b) : Uint8Array.from(b));
-    let id: number, cartellaVera: string;
+    // il primo output ridisegna tutto: una scheda appena nata, in una finestra in secondo piano, può restare bianca
+    let primo = true;
+    output.onmessage = (b) => t.write(b instanceof ArrayBuffer ? new Uint8Array(b) : Uint8Array.from(b), primo ? () => { primo = false; fit.fit(); t.refresh(0, t.rows - 1); } : undefined);
+    let id: number, cartellaVera: string, tty: string | null;
     try {
-      ({ id, cartella: cartellaVera } = await invoke<{ id: number; cartella: string }>("term_apri", { cartella: dir ?? null, cols: t.cols, rows: t.rows, output }));
+      ({ id, cartella: cartellaVera, tty } = await invoke<{ id: number; cartella: string; tty: string | null }>("term_apri", { cartella: dir ?? null, avvio: avvio ?? null, cols: t.cols, rows: t.rows, output }));
     } catch (e) {
       t.dispose(); el.remove();
       problema = String(e);
@@ -92,8 +119,14 @@
     const scrivi = (dati: string) => { coda = coda.then(() => invoke<void>("term_scrivi", { id, dati })).catch((e) => { problema = String(e); }); };
     t.onData(scrivi);
     t.onBinary(scrivi);
+    // con il titolo si legge subito anche il programma: un titolo mandato appena parte ssh non va perso al giro dopo
+    t.onTitleChange((titolo) => {
+      schede = schede.map((s) => (s.id === id ? { ...s, titolo: titolo.trim().slice(0, 80) || undefined } : s));
+      leggiProgramma(id, true);
+    });
     t.onResize(({ cols, rows }) => { invoke("term_ridimensiona", { id, cols, rows }).catch(() => {}); });
-    schede = [...schede, { id, cartella: cartellaVera, nome: nomeDi(cartellaVera), stato: "vivo" }];
+    const agente = avvio?.match(/(claude|codex)/)?.[1] as Scheda["agente"];
+    schede = [...schede, { id, cartella: cartellaVera, nome: nomeDi(cartellaVera), stato: "vivo", tty: tty ?? undefined, agente, nata: Date.now(), sessione }];
     const giaFinita = statiInAnticipo.get(id);
     if (giaFinita) { statiInAnticipo.delete(id); applicaStato(id, giaFinita); }
     attiva = id;
@@ -103,7 +136,7 @@
   export async function chiudi(id: number) {
     const s = schede.find((x) => x.id === id);
     // ponytail: senza OSC 133 non si sa se un comando sta girando, quindi si chiede sempre con la shell viva.
-    if (s?.stato === "vivo" && !(await chiedi(`Chiudere «${s.nome}»? La shell e i comandi che ci girano verranno terminati.`, "Termina e chiudi"))) return;
+    if (s?.stato === "vivo" && !(await chiedi(`Chiudere «${etichetta(s)}»? La shell e i comandi che ci girano verranno terminati.`, "Termina e chiudi"))) return;
     await invoke("term_chiudi", { id }).catch(() => {});
     terminali.get(id)?.t.dispose();
     terminali.get(id)?.el.remove();
@@ -111,6 +144,20 @@
     const i = schede.findIndex((x) => x.id === id);
     schede = schede.filter((x) => x.id !== id);
     if (attiva === id) attiva = schede[Math.min(i, schede.length - 1)]?.id ?? null;
+  }
+
+  // programma in primo piano: al massimo una lettura alla volta per scheda (un server che cambia titolo
+  // di continuo non accoda letture). Quando il programma cambia, il titolo vecchio non vale più, tranne
+  // se la lettura nasce dal titolo stesso (ssh che annuncia il server appena parte).
+  const inLettura = new Set<number>();
+  async function leggiProgramma(id: number, daTitolo = false) {
+    if (inLettura.has(id)) return;
+    inLettura.add(id);
+    try {
+      const p = (await invoke<string | null>("term_primo_piano", { id }).catch(() => null)) ?? undefined;
+      schede = schede.map((x) => x.id !== id || x.programma === p ? x
+        : { ...x, programma: p, titolo: daTitolo || (p && x.programma) ? x.titolo : undefined });
+    } finally { inLettura.delete(id); }
   }
 
   function applicaStato(id: number, p: { codice: number | null; errore: string | null }) {
@@ -144,21 +191,23 @@
       const vive = schede.filter((s) => s.stato === "vivo").length;
       if (await chiedi(`${vive === 1 ? "C'è un terminale aperto" : `Ci sono ${vive} terminali aperti`}: chiudendo Crew Deck verranno terminati.`, "Termina ed esci")) invoke("term_esci");
     });
+    // programma in primo piano: quando cambia (si entra o si esce da ssh) il vecchio titolo non vale più
+    const guarda = setInterval(() => { for (const s of schede) if (s.stato === "vivo") leggiProgramma(s.id); }, 1500);
     if (schede.length === 0) nuova();
-    return () => { osserva.disconnect(); stato.then((f) => f()); uscita.then((f) => f()); };
+    return () => { clearInterval(guarda); osserva.disconnect(); stato.then((f) => f()); uscita.then((f) => f()); };
   });
 </script>
 
 <section class="terminali" class:nascosto={!visibile} aria-label="Terminale">
   <div class="schede" role="tablist" aria-label="Sessioni del terminale">
-    {#each schede as s (s.id)}
+    {#each inVista as s (s.id)}
       <div class="scheda" class:attiva={s.id === attiva} title={s.cartella}>
         <button role="tab" aria-selected={s.id === attiva} onclick={() => (attiva = s.id)}>
-          <span class="pallino {s.stato}" aria-hidden="true"></span>{s.nome}
+          <span class="pallino {s.stato}" aria-hidden="true"></span>{etichetta(s)}
           {#if s.stato === "terminata"}<span class="nota">· codice {s.codice}</span>{/if}
           {#if s.stato === "errore"}<span class="nota">· disconnessa</span>{/if}
         </button>
-        <button class="x" aria-label="Chiudi {s.nome}" onclick={() => chiudi(s.id)}>×</button>
+        <button class="x" aria-label="Chiudi {etichetta(s)}" onclick={() => chiudi(s.id)}>×</button>
       </div>
     {/each}
     <button class="piu" aria-label="Nuova scheda" title="Nuova scheda: scegli la cartella (⌥ clic: stessa cartella)" onclick={(e) => nuovaChiedendo(e)} disabled={!tauri}>+</button>
@@ -169,12 +218,14 @@
 </section>
 
 <!-- fuori dalla sezione: visibile anche quando il terminale è nascosto (⌘Q dalla Plancia) -->
-<dialog class="domanda" bind:this={finestra} aria-label="Conferma" oncancel={(e) => { e.preventDefault(); rispondi(false); }}>
+<dialog class="domanda" bind:this={finestra} aria-label="Conferma" oncancel={(e) => { e.preventDefault(); rispondi(null); }}>
   {#if domanda}
     <p>{domanda.testo}</p>
     <div class="bottoni">
-      <button class="sec" bind:this={annullaBtn} onclick={() => rispondi(false)}>Annulla</button>
-      <button class="pericolo" onclick={() => rispondi(true)}>{domanda.si}</button>
+      <button class="sec" bind:this={annullaBtn} onclick={() => rispondi(null)}>Annulla</button>
+      {#each domanda.scelte as c (c.valore)}
+        <button class={c.tipo ?? "pri"} onclick={() => rispondi(c.valore)}>{c.etichetta}</button>
+      {/each}
     </div>
   {/if}
 </dialog>
@@ -185,6 +236,7 @@
   .schede { display: flex; align-items: stretch; gap: 2px; padding: 6px 8px 0; border-bottom: 1px solid var(--bordo); background: var(--pannello); overflow-x: auto; }
   .scheda { display: flex; align-items: center; border-radius: 6px 6px 0 0; color: var(--testo-2); }
   .scheda.attiva { background: var(--bg); color: var(--testo); }
+  .scheda [role="tab"] { max-width: 240px; overflow: hidden; text-overflow: ellipsis; }
   .scheda button { border: 0; background: transparent; cursor: pointer; padding: 6px 8px; display: flex; align-items: center; gap: 6px; white-space: nowrap; }
   .scheda .x { padding: 6px 8px 6px 2px; color: var(--testo-3); }
   .scheda .x:hover { color: var(--testo); }
@@ -205,4 +257,5 @@
   .bottoni { display: flex; justify-content: flex-end; gap: 8px; }
   .bottoni button { padding: 6px 12px; border-radius: 6px; cursor: pointer; border: 1px solid var(--bordo); background: transparent; color: var(--testo); }
   .bottoni .pericolo { background: oklch(0.55 0.17 30); border-color: transparent; color: white; }
+  .bottoni .pri { background: var(--testo); border-color: var(--testo); color: var(--bg); font-weight: 600; }
 </style>
