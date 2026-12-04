@@ -54,11 +54,12 @@ pub fn term_avvia(pty: State<PtyService>, id: u64, avvio: String) -> Result<(), 
 }
 
 #[tauri::command]
-pub fn term_apri(app: AppHandle, pty: State<PtyService>, cartella: Option<String>, cols: u16, rows: u16, output: Channel<InvokeResponseBody>) -> Result<Aperta, String> {
+pub fn term_apri(app: AppHandle, pty: State<PtyService>, cartella: Option<String>, segno: String, cols: u16, rows: u16, output: Channel<InvokeResponseBody>) -> Result<Aperta, String> {
     let dir = cartella_di_partenza(cartella)?;
+    if segno.len() < 16 || segno.len() > 64 || !segno.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') { return Err("Segno non valido.".into()); }
     let testo = dir.to_string_lossy().into_owned();
     // l'ascoltatore è registrato prima che la shell scriva: il primo prompt non si perde
-    let id = pty.create(SessionConfig { working_directory: dir }, cols, rows, move |id| Box::new(move |e: &Event| match e {
+    let id = pty.create(SessionConfig { working_directory: dir, segno }, cols, rows, move |id| Box::new(move |e: &Event| match e {
         Event::Output(b) => output.send(InvokeResponseBody::Raw(b.clone())).is_ok(),
         Event::Exit(c) => { let _ = app.emit("terminale-stato", CambioStato { id, codice: Some(*c), errore: None }); true }
         Event::Error(m) => { let _ = app.emit("terminale-stato", CambioStato { id, codice: None, errore: Some(m.clone()) }); true }

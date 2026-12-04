@@ -11,6 +11,8 @@
     // dalla shell (OSC 133): al prompt o con un comando in corso; assente = integrazione non attiva.
     // codiceCmd: codice d'uscita dell'ultimo comando, se diverso da zero. nascosta: viva ma fuori dalle schede in alto.
     fase?: "prompt" | "comando"; codiceCmd?: number; nascosta?: boolean;
+    // lavori in background o sospesi contati all'ultimo prompt
+    lavori?: number;
   };
   /// Sezione = cartella del progetto, senza «/» finale.
   export const sezioneDi = (c: string) => c.replace(/\/+$/, "") || "/";
@@ -106,9 +108,36 @@
     // il primo output ridisegna tutto: una scheda appena nata, in una finestra in secondo piano, può restare bianca
     let primo = true;
     output.onmessage = (b) => t.write(b instanceof ArrayBuffer ? new Uint8Array(b) : Uint8Array.from(b), primo ? () => { primo = false; fit.fit(); t.refresh(0, t.rows - 1); } : undefined);
-    let id: number, cartellaVera: string, tty: string | null;
+    let id: number | undefined, cartellaVera: string, tty: string | null;
+    // la shell racconta dov'è: prompt (A), comando partito (C), comando finito con il suo codice (D), cartella (OSC 7)
+    // I marcatori possono arrivare prima che la scheda sia in elenco: quanto detto finora resta in `detto`.
+    const detto: Partial<Scheda> = {};
+    const cambia = (v: Partial<Scheda>) => { Object.assign(detto, v); schede = schede.map((s) => (s.id === id ? { ...s, ...v } : s)); };
+    // l'agente parte al primo prompt della nostra shell, così non finisce in una domanda dei file di avvio
+    // di zsh né in un altro programma; senza quel prompt non parte e resta la shell
+    let daAvviare = avvio;
+    const avvia = () => { if (!daAvviare || id === undefined) return; const a = daAvviare; daAvviare = undefined; invoke("term_avvia", { id, avvio: a }).catch((e) => { problema = String(e); }); };
+    const segno = crypto.randomUUID();
+    t.parser.registerOscHandler(133, (d) => {
+      // senza il segno della scheda è output di un programma o di un server remoto: non conta
+      const p = d.split(";");
+      if (p.pop() !== segno) return true;
+      if (p[0] === "A") { cambia({ fase: "prompt", lavori: Number(p[1]) || 0 }); avvia(); }
+      else if (p[0] === "C") cambia({ fase: "comando", codiceCmd: undefined });
+      else if (p[0] === "D") cambia({ codiceCmd: Number(p[1]) || undefined });
+      return true;
+    });
+    t.parser.registerOscHandler(7, (d) => {
+      // vale solo la cartella detta dalla nostra shell al prompt (A arriva subito prima); dentro ssh si ignora
+      if (detto.fase !== "prompt") return true;
+      try {
+        const c = decodeURIComponent(new URL(d).pathname);
+        if (c) cambia({ cartella: c, nome: nomeDi(c) });
+      } catch { /* indirizzo non valido: si ignora */ }
+      return true;
+    });
     try {
-      ({ id, cartella: cartellaVera, tty } = await invoke<{ id: number; cartella: string; tty: string | null }>("term_apri", { cartella: dir ?? null, cols: t.cols, rows: t.rows, output }));
+      ({ id, cartella: cartellaVera, tty } = await invoke<{ id: number; cartella: string; tty: string | null }>("term_apri", { cartella: dir ?? null, segno, cols: t.cols, rows: t.rows, output }));
     } catch (e) {
       t.dispose(); el.remove();
       problema = String(e);
@@ -116,6 +145,7 @@
       return;
     }
     terminali.set(id, { t, fit, el });
+    if (detto.fase === "prompt") avvia();
     // In ordine: un tasto non deve superare quello prima.
     // ponytail: onBinary (vecchie codifiche del mouse) passa come testo; con byte > 127 servirà un comando a parte.
     let coda = Promise.resolve();
@@ -127,29 +157,9 @@
       schede = schede.map((s) => (s.id === id ? { ...s, titolo: titolo.trim().slice(0, 80) || undefined } : s));
       leggiProgramma(id, true);
     });
-    // la shell racconta dov'è: prompt (A), comando partito (C), comando finito con il suo codice (D), cartella (OSC 7)
-    const cambia = (v: Partial<Scheda>) => { schede = schede.map((s) => (s.id === id ? { ...s, ...v } : s)); };
-    // l'agente parte al primo prompt, così non finisce in una domanda dei file di avvio di zsh;
-    // senza integrazione (nessun prompt entro 3 s) parte lo stesso
-    let daAvviare = avvio;
-    const avvia = () => { if (!daAvviare) return; const a = daAvviare; daAvviare = undefined; invoke("term_avvia", { id, avvio: a }).catch((e) => { problema = String(e); }); };
-    if (avvio) setTimeout(avvia, 3000);
-    t.parser.registerOscHandler(133, (d) => {
-      if (d === "A") { cambia({ fase: "prompt" }); avvia(); }
-      else if (d === "C") cambia({ fase: "comando", codiceCmd: undefined });
-      else if (d.startsWith("D;")) cambia({ codiceCmd: Number(d.slice(2)) || undefined });
-      return true;
-    });
-    t.parser.registerOscHandler(7, (d) => {
-      try {
-        const c = decodeURIComponent(new URL(d).pathname);
-        if (c) cambia({ cartella: c, nome: nomeDi(c) });
-      } catch { /* indirizzo non valido: si ignora */ }
-      return true;
-    });
     t.onResize(({ cols, rows }) => { invoke("term_ridimensiona", { id, cols, rows }).catch(() => {}); });
     const agente = avvio?.match(/(claude|codex)/)?.[1] as Scheda["agente"];
-    schede = [...schede, { id, cartella: cartellaVera, nome: nomeDi(cartellaVera), stato: "vivo", tty: tty ?? undefined, agente, nata: Date.now(), sessione }];
+    schede = [...schede, { id, cartella: cartellaVera, nome: nomeDi(cartellaVera), stato: "vivo", tty: tty ?? undefined, agente, nata: Date.now(), sessione, ...detto }];
     const giaFinita = statiInAnticipo.get(id);
     if (giaFinita) { statiInAnticipo.delete(id); applicaStato(id, giaFinita); }
     attiva = id;
@@ -160,8 +170,9 @@
     const s = schede.find((x) => x.id === id);
     // al prompt non gira niente: si chiude e basta. Con un comando in corso (o senza integrazione, dove
     // non si può sapere) si chiede: «Nascondi» la toglie dalle schede in alto e la lascia viva nella colonna.
-    if (s?.stato === "vivo" && s.fase !== "prompt") {
-      const scelta = await scegli(`In «${etichetta(s)}» c'è un comando in corso. Che cosa faccio?`, [
+    if (s?.stato === "vivo" && (s.fase !== "prompt" || s.lavori)) {
+      const cosa = s.fase === "comando" ? "c'è un comando in corso" : s.fase === "prompt" ? "ci sono lavori in background" : "non so se gira qualcosa";
+      const scelta = await scegli(`In «${etichetta(s)}» ${cosa}. Che cosa faccio?`, [
         { etichetta: "Nascondi", valore: "nascondi", tipo: "sec" },
         { etichetta: "Termina e chiudi", valore: "chiudi", tipo: "pericolo" },
       ]);

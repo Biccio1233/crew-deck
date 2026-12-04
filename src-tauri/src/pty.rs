@@ -19,6 +19,9 @@ const GRAZIA: Duration = Duration::from_secs(2);
 
 pub struct SessionConfig {
     pub working_directory: PathBuf,
+    /// Segno segreto della scheda: la shell lo mette nei suoi marcatori, così l'output di un programma
+    /// o di un server remoto non può fingersi il prompt.
+    pub segno: String,
 }
 
 pub enum Event {
@@ -117,6 +120,8 @@ impl PtyService {
                 None => command.env_remove("CREWDECK_ZDOTDIR"),
             }
             command.env("ZDOTDIR", dir);
+            command.env("CREWDECK_TMP", dir);
+            command.env("CREWDECK_SEGNO", &config.segno);
         }
 
         let mut reader = pair.master.try_clone_reader()?;
@@ -285,7 +290,7 @@ mod tests {
 
     fn apri(t: &PtyService, dir: &std::path::Path) -> (u64, mpsc::Receiver<Event>) {
         let (tx, rx) = mpsc::channel();
-        let id = t.create(SessionConfig { working_directory: dir.to_path_buf() }, 80, 24, |_| Box::new(move |e: &Event| tx.send(copia(e)).is_ok())).unwrap();
+        let id = t.create(SessionConfig { working_directory: dir.to_path_buf(), segno: "prova".into() }, 80, 24, |_| Box::new(move |e: &Event| tx.send(copia(e)).is_ok())).unwrap();
         (id, rx)
     }
 
@@ -365,7 +370,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let t = PtyService::default();
         let (tx, rx) = mpsc::channel();
-        let id = t.create(SessionConfig { working_directory: dir.path().to_path_buf() }, 80, 24, |_| Box::new(move |_: &Event| { let _ = tx.send(()); false })).unwrap();
+        let id = t.create(SessionConfig { working_directory: dir.path().to_path_buf(), segno: "prova".into() }, 80, 24, |_| Box::new(move |_: &Event| { let _ = tx.send(()); false })).unwrap();
         rx.recv_timeout(Duration::from_secs(10)).unwrap();
         // Nessuno ascolta: la shell deve comunque eseguire.
         t.write(id, b"echo vivo > prova\r").unwrap();
@@ -444,13 +449,13 @@ mod tests {
         let t = PtyService::default();
         let (id, rx) = apri(&t, &vera);
         let mut buf = Vec::new();
-        aspetta(&rx, b"\x1b]133;A\x07", &mut buf);
+        aspetta(&rx, b"\x1b]133;A;0;prova\x07", &mut buf);
         let testo = String::from_utf8_lossy(&buf).into_owned();
         assert!(testo.contains(&format!("{}\x07", vera.display())), "manca la cartella (OSC 7): {testo:?}");
         buf.clear();
         t.write(id, b"false\r").unwrap();
-        aspetta(&rx, b"\x1b]133;C\x07", &mut buf);
-        aspetta(&rx, b"\x1b]133;D;1\x07", &mut buf);
+        aspetta(&rx, b"\x1b]133;C;prova\x07", &mut buf);
+        aspetta(&rx, b"\x1b]133;D;1;prova\x07", &mut buf);
         // alla fine la shell ha di nuovo lo ZDOTDIR dell'utente, non quello temporaneo
         buf.clear();
         t.write(id, b"echo zd=${ZDOTDIR:-vuoto} tmp=${CREWDECK_TMP:-vuoto}.\r").unwrap();
