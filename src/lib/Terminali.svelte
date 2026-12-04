@@ -8,6 +8,9 @@
     tty?: string; agente?: "claude" | "codex";
     // quando è nata (ms) e, se riprende una conversazione, quale («agente:id»)
     nata: number; sessione?: string;
+    // dalla shell (OSC 133): al prompt o con un comando in corso; assente = integrazione non attiva.
+    // codiceCmd: codice d'uscita dell'ultimo comando, se diverso da zero. nascosta: viva ma fuori dalle schede in alto.
+    fase?: "prompt" | "comando"; codiceCmd?: number; nascosta?: boolean;
   };
   /// Sezione = cartella del progetto, senza «/» finale.
   export const sezioneDi = (c: string) => c.replace(/\/+$/, "") || "/";
@@ -28,7 +31,7 @@
 
   // sezione: in alto solo le schede di quella cartella (null = tutte)
   let { schede = $bindable<Scheda[]>([]), attiva = $bindable<number | null>(null), visibile = true, sezione = null as string | null } = $props();
-  const inVista = $derived(sezione === null ? schede : schede.filter((s) => sezioneDi(s.cartella) === sezione));
+  const inVista = $derived(schede.filter((s) => !s.nascosta && (sezione === null || sezioneDi(s.cartella) === sezione)));
 
   let host: HTMLDivElement;
   let problema = $state<string | null>(null);
@@ -105,7 +108,7 @@
     output.onmessage = (b) => t.write(b instanceof ArrayBuffer ? new Uint8Array(b) : Uint8Array.from(b), primo ? () => { primo = false; fit.fit(); t.refresh(0, t.rows - 1); } : undefined);
     let id: number, cartellaVera: string, tty: string | null;
     try {
-      ({ id, cartella: cartellaVera, tty } = await invoke<{ id: number; cartella: string; tty: string | null }>("term_apri", { cartella: dir ?? null, avvio: avvio ?? null, cols: t.cols, rows: t.rows, output }));
+      ({ id, cartella: cartellaVera, tty } = await invoke<{ id: number; cartella: string; tty: string | null }>("term_apri", { cartella: dir ?? null, cols: t.cols, rows: t.rows, output }));
     } catch (e) {
       t.dispose(); el.remove();
       problema = String(e);
@@ -124,6 +127,26 @@
       schede = schede.map((s) => (s.id === id ? { ...s, titolo: titolo.trim().slice(0, 80) || undefined } : s));
       leggiProgramma(id, true);
     });
+    // la shell racconta dov'è: prompt (A), comando partito (C), comando finito con il suo codice (D), cartella (OSC 7)
+    const cambia = (v: Partial<Scheda>) => { schede = schede.map((s) => (s.id === id ? { ...s, ...v } : s)); };
+    // l'agente parte al primo prompt, così non finisce in una domanda dei file di avvio di zsh;
+    // senza integrazione (nessun prompt entro 3 s) parte lo stesso
+    let daAvviare = avvio;
+    const avvia = () => { if (!daAvviare) return; const a = daAvviare; daAvviare = undefined; invoke("term_avvia", { id, avvio: a }).catch((e) => { problema = String(e); }); };
+    if (avvio) setTimeout(avvia, 3000);
+    t.parser.registerOscHandler(133, (d) => {
+      if (d === "A") { cambia({ fase: "prompt" }); avvia(); }
+      else if (d === "C") cambia({ fase: "comando", codiceCmd: undefined });
+      else if (d.startsWith("D;")) cambia({ codiceCmd: Number(d.slice(2)) || undefined });
+      return true;
+    });
+    t.parser.registerOscHandler(7, (d) => {
+      try {
+        const c = decodeURIComponent(new URL(d).pathname);
+        if (c) cambia({ cartella: c, nome: nomeDi(c) });
+      } catch { /* indirizzo non valido: si ignora */ }
+      return true;
+    });
     t.onResize(({ cols, rows }) => { invoke("term_ridimensiona", { id, cols, rows }).catch(() => {}); });
     const agente = avvio?.match(/(claude|codex)/)?.[1] as Scheda["agente"];
     schede = [...schede, { id, cartella: cartellaVera, nome: nomeDi(cartellaVera), stato: "vivo", tty: tty ?? undefined, agente, nata: Date.now(), sessione }];
@@ -135,15 +158,33 @@
 
   export async function chiudi(id: number) {
     const s = schede.find((x) => x.id === id);
-    // ponytail: senza OSC 133 non si sa se un comando sta girando, quindi si chiede sempre con la shell viva.
-    if (s?.stato === "vivo" && !(await chiedi(`Chiudere «${etichetta(s)}»? La shell e i comandi che ci girano verranno terminati.`, "Termina e chiudi"))) return;
+    // al prompt non gira niente: si chiude e basta. Con un comando in corso (o senza integrazione, dove
+    // non si può sapere) si chiede: «Nascondi» la toglie dalle schede in alto e la lascia viva nella colonna.
+    if (s?.stato === "vivo" && s.fase !== "prompt") {
+      const scelta = await scegli(`In «${etichetta(s)}» c'è un comando in corso. Che cosa faccio?`, [
+        { etichetta: "Nascondi", valore: "nascondi", tipo: "sec" },
+        { etichetta: "Termina e chiudi", valore: "chiudi", tipo: "pericolo" },
+      ]);
+      if (scelta === "nascondi") {
+        schede = schede.map((x) => (x.id === id ? { ...x, nascosta: true } : x));
+        if (attiva === id) attiva = schede.find((x) => !x.nascosta)?.id ?? null;
+        return;
+      }
+      if (scelta !== "chiudi") return;
+    }
     await invoke("term_chiudi", { id }).catch(() => {});
     terminali.get(id)?.t.dispose();
     terminali.get(id)?.el.remove();
     terminali.delete(id);
     const i = schede.findIndex((x) => x.id === id);
     schede = schede.filter((x) => x.id !== id);
-    if (attiva === id) attiva = schede[Math.min(i, schede.length - 1)]?.id ?? null;
+    if (attiva === id) attiva = (schede.slice(i).find((x) => !x.nascosta) ?? schede.slice(0, i).reverse().find((x) => !x.nascosta))?.id ?? null;
+  }
+
+  /// Porta in vista una scheda (anche nascosta) e la rende attiva.
+  export function mostra(id: number) {
+    schede = schede.map((x) => (x.id === id && x.nascosta ? { ...x, nascosta: false } : x));
+    attiva = id;
   }
 
   // programma in primo piano: al massimo una lettura alla volta per scheda (un server che cambia titolo

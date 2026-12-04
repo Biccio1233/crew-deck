@@ -142,7 +142,11 @@
 
   const apriDettagli = (s: Vista) => (aperta = aperta === chiave(s) ? null : chiave(s));
   const dove = (s: Vista) => (schedaDi(s) ? "qui" : s.posizione ? nomeApp(s.posizione.app) : appDesktop(s));
-  function vaiAScheda(id: number) { schedaAttiva = id; vista = "terminale"; }
+  function vaiAScheda(id: number) { terminali?.mostra(id); vista = "terminale"; }
+  const statoScheda = (t: Scheda) =>
+    t.stato === "terminata" ? `codice ${t.codice}` : t.stato !== "vivo" ? "disconnessa"
+    : (t.nascosta ? "nascosta · " : "") + (t.agente && t.programma ? (t.agente === "claude" ? "Claude" : "Codex")
+      : t.fase === "comando" ? "comando in corso" : t.fase === "prompt" ? (t.codiceCmd ? `al prompt · codice ${t.codiceCmd}` : "al prompt") : "shell");
   // Clic su un agente: la sua scheda se gira qui; se è chiuso lo riprende in una scheda nuova;
   // se gira in un'altra app chiede se andarci o spostarlo qui (dopo averlo chiuso là).
   async function clicRiga(s: Vista) {
@@ -409,7 +413,7 @@
             {#each g.shell as t (t.id)}
               <li><button class="voce" aria-current={vista === "terminale" && t.id === schedaAttiva} title={t.cartella} onclick={() => vaiAScheda(t.id)}>
                 <span class="pt {t.stato}" aria-hidden="true"></span><span class="voce-nome">{etichetta(t)}</span>
-                <span class="voce-stato">{t.stato === "vivo" && t.agente && t.programma ? (t.agente === "claude" ? "Claude" : "Codex") : t.stato === "vivo" ? "shell" : t.stato === "terminata" ? `codice ${t.codice}` : "disconnessa"}</span>
+                <span class="voce-stato" class:errore={t.fase === "prompt" && !!t.codiceCmd}>{statoScheda(t)}</span>
               </button></li>
             {/each}
           </ul>
@@ -656,6 +660,7 @@
   .piu-sezione { margin-left: auto; border: 0; background: transparent; color: var(--testo-3); cursor: pointer; font-size: 14px; padding: 0 6px; line-height: 1; }
   .piu-sezione:hover { color: var(--testo); }
   ul.shell li { border: 0; display: block; }
+  .voce-stato.errore { color: var(--c-aspetta); }
   .dove.qui { color: var(--c-finito); }
   .nuovo { margin-left: 8px; border: 1px solid var(--bordo); background: transparent; color: var(--testo); border-radius: 6px; padding: 4px 10px; cursor: pointer; white-space: nowrap; }
   .nuovo:hover { background: var(--riga-hover); }
