@@ -78,7 +78,7 @@ pub fn term_chiudi(pty: State<PtyService>, id: u64) {
     pty.kill(id);
 }
 
-/// Il programma in primo piano nella scheda (es. «ssh tessa»), o nulla se c'è la shell al prompt.
+/// Il programma in primo piano nella scheda (es. «ssh server1»), o nulla se c'è la shell al prompt.
 #[tauri::command]
 pub async fn term_primo_piano(pty: State<'_, PtyService>, id: u64) -> Result<Option<String>, String> {
     let Some(g) = pty.primo_piano(id) else { return Ok(None) };
@@ -89,7 +89,7 @@ pub async fn term_primo_piano(pty: State<'_, PtyService>, id: u64) -> Result<Opt
 }
 
 /// Nome corto del programma per l'etichetta: solo il comando («/usr/bin/top» → «top»), mai gli argomenti,
-/// che possono contenere segreti; per ssh e mosh si aggiunge il server («ssh tessa»).
+/// che possono contenere segreti; per ssh e mosh si aggiunge il server («ssh server1»).
 fn nome_programma(args: &str) -> Option<String> {
     let mut parti = args.split_whitespace();
     let primo = parti.next()?;
@@ -130,8 +130,8 @@ mod tests {
 
     #[test]
     fn il_nome_del_programma_e_corto_e_senza_percorso() {
-        assert_eq!(nome_programma("/usr/bin/ssh tessa\n").as_deref(), Some("ssh tessa"));
-        assert_eq!(nome_programma("ssh -p 2222 -i chiave utente@tessa").as_deref(), Some("ssh utente@tessa"));
+        assert_eq!(nome_programma("/usr/bin/ssh server1\n").as_deref(), Some("ssh server1"));
+        assert_eq!(nome_programma("ssh -p 2222 -i chiave utente@server1").as_deref(), Some("ssh utente@server1"));
         assert_eq!(nome_programma("top").as_deref(), Some("top"));
         assert_eq!(nome_programma("").as_deref(), None);
         // gli argomenti possono contenere segreti: non vanno nell'etichetta
