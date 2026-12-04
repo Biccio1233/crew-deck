@@ -215,7 +215,9 @@
   // cambio di scheda o di vista: si mostra la scheda attiva e la si adatta allo spazio
   $effect(() => {
     const voce = attiva !== null ? terminali.get(attiva) : undefined;
-    if (!voce || !visibile) return;
+    // nessuna scheda in vista (tutte chiuse o nascoste): il riquadro resta vuoto
+    if (!voce) { mostraSolo(undefined); return; }
+    if (!visibile) return;
     mostraSolo(voce.el);
     requestAnimationFrame(() => { voce.fit.fit(); voce.t.focus(); });
   });
