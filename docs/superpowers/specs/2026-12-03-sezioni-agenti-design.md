@@ -1,6 +1,6 @@
 # Sezioni e agenti: Crew Deck come terminale degli agenti
 
-Data: 2026-12-03 · Stato: bozza da approvare · Segue A1b (Plancia nella colonna).
+Data: 2026-12-03 · Stato: approvato dal proprietario (03/12), costruito sul ramo `plancia-laterale` · Segue A1b (Plancia nella colonna).
 
 ## Perché
 

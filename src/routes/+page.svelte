@@ -152,6 +152,9 @@
     // le conversazioni nate nelle app desktop si aprono nell'app; pi non si riprende da qui
     if (appDesktop(s) || s.agente === "pi" || (!s.posizione && !s.cartella)) return apri(s);
     if (!s.posizione) return riprendiQui(s);
+    // il processo gira in una scheda di Crew Deck ma il collegamento con la conversazione è solo stimato: si va alla scheda
+    const stessoTerminale = schede.find((t) => t.tty && t.tty === s.posizione!.tty);
+    if (stessoTerminale) return vaiAScheda(stessoTerminale.id);
     const fuori = nomeApp(s.posizione.app);
     const scelta = await terminali?.scegli(`«${s.progetto}» lavora in ${fuori}.`, [
       { etichetta: "Sposta qui", valore: "sposta", tipo: "sec" },
@@ -666,7 +669,7 @@
   .riga:hover { background: var(--riga-hover); }
   .ico { display: flex; justify-content: center; padding-top: 1px; }
   .principale { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
-  .r1 { display: flex; gap: 8px; align-items: baseline; min-width: 0; }
+  .r1 { display: flex; gap: 8px; align-items: baseline; min-width: 0; flex-shrink: 0; max-width: 100%; }
   .progetto { font-weight: 600; font-size: 13.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex-shrink: 0; max-width: 60%; }
   .principale { overflow: hidden; }
   .titolo { color: var(--testo-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

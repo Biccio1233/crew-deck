@@ -100,7 +100,9 @@
     mostraSolo(el);
     fit.fit();
     const output = new Channel<ArrayBuffer | number[]>();
-    output.onmessage = (b) => t.write(b instanceof ArrayBuffer ? new Uint8Array(b) : Uint8Array.from(b));
+    // il primo output ridisegna tutto: una scheda appena nata, in una finestra in secondo piano, può restare bianca
+    let primo = true;
+    output.onmessage = (b) => t.write(b instanceof ArrayBuffer ? new Uint8Array(b) : Uint8Array.from(b), primo ? () => { primo = false; fit.fit(); t.refresh(0, t.rows - 1); } : undefined);
     let id: number, cartellaVera: string, tty: string | null;
     try {
       ({ id, cartella: cartellaVera, tty } = await invoke<{ id: number; cartella: string; tty: string | null }>("term_apri", { cartella: dir ?? null, avvio: avvio ?? null, cols: t.cols, rows: t.rows, output }));
