@@ -80,7 +80,11 @@
   );
   const ORDINE: Record<Stato, number> = { aspetta: 0, lavora: 1, finito: 2, inattivo: 3 };
   // agente ↔ scheda di Crew Deck: stesso terminale (tty)
-  const schedaDi = (s: Vista) => (s.posizione?.tty ? schede.find((t) => t.tty === s.posizione!.tty) : undefined);
+  // Prima la conversazione ripresa in quella scheda (certa). Poi il terminale, ma solo se la conversazione
+  // si è mossa dopo la nascita della scheda: una conversazione vecchia della stessa cartella non è l'agente appena avviato.
+  const schedaDi = (s: Vista) =>
+    schede.find((t) => t.sessione === chiave(s)) ??
+    (s.posizione?.tty ? schede.find((t) => t.tty === s.posizione!.tty && !t.sessione && s.ultima_attivita >= t.nata - 5000) : undefined);
   // sezione = cartella del progetto: agenti della Plancia (secondo il filtro) e schede senza agente
   const gruppi = $derived.by(() => {
     const m = new Map<string, { sezione: string; nome: string; agenti: Vista[]; shell: Scheda[]; attivita: number; aspetta: boolean }>();
@@ -96,9 +100,10 @@
       g.attivita = Math.max(g.attivita, s.ultima_attivita);
       g.aspetta ||= s.stato === "aspetta";
     }
-    const collegate = new Set(umane.map(schedaDi).filter(Boolean).map((t) => t!.id));
+    // una scheda sparisce dall'elenco «shell» solo se la riga del suo agente è davvero in elenco
+    const collegate = new Set([...m.values()].flatMap((g) => g.agenti).map(schedaDi).filter(Boolean).map((t) => t!.id));
     for (const t of schede) if (!collegate.has(t.id)) { const g = gruppo(t.cartella); g.shell.push(t); g.attivita = Math.max(g.attivita, ora); }
-    for (const g of m.values()) g.agenti.sort((a, b) => ORDINE[a.stato] - ORDINE[b.stato] || b.ultima_attivita - a.ultima_attivita);
+    for (const g of m.values()) g.agenti.sort((a, b) => Number(!!schedaDi(b)) - Number(!!schedaDi(a)) || ORDINE[a.stato] - ORDINE[b.stato] || b.ultima_attivita - a.ultima_attivita);
     return [...m.values()].sort((a, b) => Number(b.aspetta) - Number(a.aspetta) || b.attivita - a.attivita);
   });
   const naviga = $derived(conta.lavora > 0);
@@ -144,12 +149,10 @@
     if (inCorso) return;
     const qui = schedaDi(s);
     if (qui) return vaiAScheda(qui.id);
-    const fuori = s.posizione ? nomeApp(s.posizione.app) : appDesktop(s);
-    if (!fuori) {
-      if (s.agente === "pi" || !s.cartella) return apri(s);
-      vista = "terminale";
-      return terminali?.nuova(s.cartella, `riprendi:${s.agente}:${s.id}`);
-    }
+    // le conversazioni nate nelle app desktop si aprono nell'app; pi non si riprende da qui
+    if (appDesktop(s) || s.agente === "pi" || (!s.posizione && !s.cartella)) return apri(s);
+    if (!s.posizione) return riprendiQui(s);
+    const fuori = nomeApp(s.posizione.app);
     const scelta = await terminali?.scegli(`«${s.progetto}» lavora in ${fuori}.`, [
       { etichetta: "Sposta qui", valore: "sposta", tipo: "sec" },
       { etichetta: `Vai in ${fuori}`, valore: "vai" },
@@ -158,14 +161,21 @@
     if (scelta !== "sposta") return;
     // si riprende solo quando la Plancia la vede chiusa: due copie della stessa conversazione si pestano i piedi
     const ora_ = sessioni.find((x) => chiave(x) === chiave(s));
-    if (ora_?.posizione || appDesktop(s)) {
+    if (ora_?.posizione) {
       esito = { testo: `«${s.progetto}» è ancora aperta in ${fuori}: chiudila lì (per esempio con /exit), poi scegli di nuovo «Sposta qui».`, errore: true };
       clearTimeout(timerEsito);
       timerEsito = setTimeout(() => (esito = null), 9000);
       return;
     }
+    await riprendiQui(s);
+  }
+  // una sola ripresa alla volta per conversazione: due copie dello stesso id si pestano i piedi
+  async function riprendiQui(s: Vista) {
+    if (inCorso || schedaDi(s)) return;
+    inCorso = chiave(s);
     vista = "terminale";
-    terminali?.nuova(s.cartella ?? undefined, `riprendi:${s.agente}:${s.id}`);
+    try { await terminali?.nuova(s.cartella ?? undefined, `riprendi:${s.agente}:${s.id}`, chiave(s)); }
+    finally { inCorso = null; }
   }
 
   let esito = $state<{ testo: string; errore: boolean; annulla?: () => void } | null>(null);
@@ -350,7 +360,7 @@
                 </span>
               </button>
               <button class="vai" class:viva={!!s.posizione || !!appDesktop(s)} disabled={inCorso === chiave(s) || (!s.posizione && !appDesktop(s) && !s.cartella)}
-                onclick={() => apri(s)} aria-label={etichettaAzione(s)} title={appDesktop(s) ? `Apre la conversazione nell'${appDesktop(s)}` : s.posizione ? "Porta in primo piano la scheda dove gira" : "Riprende la sessione in un terminale esterno"}>
+                onclick={() => (schedaDi(s) || (!s.posizione && !appDesktop(s)) ? clicRiga(s) : apri(s))} aria-label={schedaDi(s) ? "Vai alla scheda" : etichettaAzione(s)} title={schedaDi(s) ? "Vai alla sua scheda" : appDesktop(s) ? `Apre la conversazione nell'${appDesktop(s)}` : s.posizione ? "Porta in primo piano la scheda dove gira" : "Riprende la conversazione in una scheda di Crew Deck"}>
                 {#if s.posizione || appDesktop(s)}
                   <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 3h7v7M13 3L6.5 9.5M11 9.5V13H3V5h3.5" /></svg>
                 {:else}
@@ -396,7 +406,7 @@
             {#each g.shell as t (t.id)}
               <li><button class="voce" aria-current={vista === "terminale" && t.id === schedaAttiva} title={t.cartella} onclick={() => vaiAScheda(t.id)}>
                 <span class="pt {t.stato}" aria-hidden="true"></span><span class="voce-nome">{etichetta(t)}</span>
-                <span class="voce-stato">{t.agente ? (t.agente === "claude" ? "Claude, in avvio" : "Codex, in avvio") : t.stato === "vivo" ? "shell" : t.stato === "terminata" ? `codice ${t.codice}` : "disconnessa"}</span>
+                <span class="voce-stato">{t.stato === "vivo" && t.agente && t.programma ? (t.agente === "claude" ? "Claude" : "Codex") : t.stato === "vivo" ? "shell" : t.stato === "terminata" ? `codice ${t.codice}` : "disconnessa"}</span>
               </button></li>
             {/each}
           </ul>

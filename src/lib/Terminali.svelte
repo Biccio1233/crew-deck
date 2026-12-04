@@ -6,6 +6,8 @@
     titolo?: string; programma?: string;
     // terminale della scheda (collega l'agente della Plancia) e agente avviato dal «+»
     tty?: string; agente?: "claude" | "codex";
+    // quando è nata (ms) e, se riprende una conversazione, quale («agente:id»)
+    nata: number; sessione?: string;
   };
   /// Sezione = cartella del progetto, senza «/» finale.
   export const sezioneDi = (c: string) => c.replace(/\/+$/, "") || "/";
@@ -85,7 +87,7 @@
   }
 
   /// `avvio`: «claude», «codex» o «riprendi:<agente>:<id>» (controllato dal backend).
-  export async function nuova(cartella?: string, avvio?: string) {
+  export async function nuova(cartella?: string, avvio?: string, sessione?: string) {
     problema = null;
     const dir = cartella ?? schede.find((s) => s.id === attiva)?.cartella;
     const el = document.createElement("div");
@@ -122,7 +124,7 @@
     });
     t.onResize(({ cols, rows }) => { invoke("term_ridimensiona", { id, cols, rows }).catch(() => {}); });
     const agente = avvio?.match(/(claude|codex)/)?.[1] as Scheda["agente"];
-    schede = [...schede, { id, cartella: cartellaVera, nome: nomeDi(cartellaVera), stato: "vivo", tty: tty ?? undefined, agente }];
+    schede = [...schede, { id, cartella: cartellaVera, nome: nomeDi(cartellaVera), stato: "vivo", tty: tty ?? undefined, agente, nata: Date.now(), sessione }];
     const giaFinita = statiInAnticipo.get(id);
     if (giaFinita) { statiInAnticipo.delete(id); applicaStato(id, giaFinita); }
     attiva = id;

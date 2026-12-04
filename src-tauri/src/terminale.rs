@@ -22,7 +22,8 @@ pub struct Aperta {
 
 /// Comando da avviare nella scheda appena aperta: solo valori fissi, mai testo libero dalla pagina.
 fn comando_avvio(avvio: &str) -> Result<String, String> {
-    let id_valido = |id: &str| !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+    // mai un trattino in testa: l'agente lo leggerebbe come opzione
+    let id_valido = |id: &str| id.starts_with(|c: char| c.is_ascii_alphanumeric()) && id.len() <= 64 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
     match avvio.split(':').collect::<Vec<_>>().as_slice() {
         ["claude"] => Ok("claude".into()),
         ["codex"] => Ok("codex".into()),
@@ -57,7 +58,11 @@ pub fn term_apri(app: AppHandle, pty: State<PtyService>, cartella: Option<String
         Event::Error(m) => { let _ = app.emit("terminale-stato", CambioStato { id, codice: None, errore: Some(m.clone()) }); true }
     })).map_err(|e| format!("La shell non è partita: {e}"))?;
     // la shell lo legge appena è pronta (i byte aspettano nel terminale)
-    if let Some(c) = comando { pty.write(id, format!("{c}\r").as_bytes()).map_err(|e| e.to_string())?; }
+    // ponytail: se la configurazione di zsh chiede qualcosa all'avvio, il comando finisce lì; si supera
+    // aspettando il primo prompt (integrazione con la shell, passo A2).
+    if let Some(c) = comando {
+        if let Err(e) = pty.write(id, format!("{c}\r").as_bytes()) { pty.kill(id); return Err(e.to_string()); }
+    }
     let tty = pty.elenco().into_iter().find(|i| i.id == id).and_then(|i| i.tty);
     Ok(Aperta { id, cartella: testo, tty })
 }
@@ -95,7 +100,15 @@ fn nome_programma(args: &str) -> Option<String> {
     let primo = parti.next()?;
     let nome = primo.rsplit('/').next().unwrap_or(primo).trim_start_matches('-');
     if nome.is_empty() { return None; }
-    let server = ["ssh", "mosh"].contains(&nome).then(|| parti.filter(|a| !a.starts_with('-')).last()).flatten();
+    // il server è il primo argomento che non è un'opzione (né il valore di un'opzione): quello che segue è il comando remoto
+    let server = ["ssh", "mosh"].contains(&nome).then(|| {
+        let mut salta = false;
+        parti.find(|a| {
+            if std::mem::take(&mut salta) { return false; }
+            if let Some(o) = a.strip_prefix('-') { salta = o.len() == 1 && "BbcDEeFIiJLlmOopQRSWw".contains(o); return false; }
+            true
+        })
+    }).flatten();
     let tutto = match server { Some(s) => format!("{nome} {s}"), None => nome.to_string() };
     Some(if tutto.chars().count() > 32 { format!("{}…", tutto.chars().take(31).collect::<String>()) } else { tutto })
 }
@@ -124,6 +137,7 @@ mod tests {
         assert_eq!(comando_avvio("riprendi:claude:0a1b-2c").as_deref(), Ok("claude --resume 0a1b-2c"));
         assert!(comando_avvio("riprendi:claude:a;rm").is_err());
         assert!(comando_avvio("riprendi:claude:").is_err());
+        assert!(comando_avvio("riprendi:codex:--help").is_err());
         assert!(comando_avvio("bash").is_err());
         assert!(comando_avvio("claude:extra").is_err());
     }
@@ -132,6 +146,7 @@ mod tests {
     fn il_nome_del_programma_e_corto_e_senza_percorso() {
         assert_eq!(nome_programma("/usr/bin/ssh server1\n").as_deref(), Some("ssh server1"));
         assert_eq!(nome_programma("ssh -p 2222 -i chiave utente@server1").as_deref(), Some("ssh utente@server1"));
+        assert_eq!(nome_programma("ssh server1 mysql -pSEGRETO db").as_deref(), Some("ssh server1"));
         assert_eq!(nome_programma("top").as_deref(), Some("top"));
         assert_eq!(nome_programma("").as_deref(), None);
         // gli argomenti possono contenere segreti: non vanno nell'etichetta
