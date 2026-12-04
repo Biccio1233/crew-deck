@@ -3,6 +3,7 @@ pub mod adapters;
 pub mod azioni;
 pub mod carteggio;
 pub mod documenti;
+pub mod integrazione;
 pub mod localizza;
 pub mod engine;
 pub mod model;
@@ -369,7 +370,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![sessioni, apri_sessione, giudica_prompt, riscrivi_prompt, suggerisci_risposta, invia_prompt, nuova_sessione, scegli_cartella, riga_cervello, crea_cervello, chiudi_sessione, stato_cmux, debriefing, hook_attese, attiva_hook_attese, imposta_riassunti,
-            terminale::term_apri, terminale::term_scrivi, terminale::term_ridimensiona, terminale::term_chiudi, terminale::term_elenco, terminale::term_primo_piano, terminale::term_esci])
+            terminale::term_apri, terminale::term_scrivi, terminale::term_ridimensiona, terminale::term_chiudi, terminale::term_elenco, terminale::term_primo_piano, terminale::term_avvia, terminale::term_esci])
         .on_menu_event(|app, event| {
             if event.id() == "esci" {
                 esci_o_chiedi(app);
