@@ -46,23 +46,24 @@ fn cartella_di_partenza(cartella: Option<String>) -> Result<PathBuf, String> {
 }
 
 /// Apre una sessione nella cartella indicata (o nella home) e manda l'output sul canale.
+/// Avvia l'agente nella scheda: la pagina lo chiama quando la shell arriva al primo prompt.
 #[tauri::command]
-pub fn term_apri(app: AppHandle, pty: State<PtyService>, cartella: Option<String>, avvio: Option<String>, cols: u16, rows: u16, output: Channel<InvokeResponseBody>) -> Result<Aperta, String> {
+pub fn term_avvia(pty: State<PtyService>, id: u64, avvio: String) -> Result<(), String> {
+    let comando = comando_avvio(&avvio)?;
+    pty.write(id, format!("{comando}\r").as_bytes()).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn term_apri(app: AppHandle, pty: State<PtyService>, cartella: Option<String>, segno: String, cols: u16, rows: u16, output: Channel<InvokeResponseBody>) -> Result<Aperta, String> {
     let dir = cartella_di_partenza(cartella)?;
-    let comando = avvio.as_deref().map(comando_avvio).transpose()?;
+    if segno.len() < 16 || segno.len() > 64 || !segno.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') { return Err("Segno non valido.".into()); }
     let testo = dir.to_string_lossy().into_owned();
     // l'ascoltatore è registrato prima che la shell scriva: il primo prompt non si perde
-    let id = pty.create(SessionConfig { working_directory: dir }, cols, rows, move |id| Box::new(move |e: &Event| match e {
+    let id = pty.create(SessionConfig { working_directory: dir, segno }, cols, rows, move |id| Box::new(move |e: &Event| match e {
         Event::Output(b) => output.send(InvokeResponseBody::Raw(b.clone())).is_ok(),
         Event::Exit(c) => { let _ = app.emit("terminale-stato", CambioStato { id, codice: Some(*c), errore: None }); true }
         Event::Error(m) => { let _ = app.emit("terminale-stato", CambioStato { id, codice: None, errore: Some(m.clone()) }); true }
     })).map_err(|e| format!("La shell non è partita: {e}"))?;
-    // la shell lo legge appena è pronta (i byte aspettano nel terminale)
-    // ponytail: se la configurazione di zsh chiede qualcosa all'avvio, il comando finisce lì; si supera
-    // aspettando il primo prompt (integrazione con la shell, passo A2).
-    if let Some(c) = comando {
-        if let Err(e) = pty.write(id, format!("{c}\r").as_bytes()) { pty.kill(id); return Err(e.to_string()); }
-    }
     let tty = pty.elenco().into_iter().find(|i| i.id == id).and_then(|i| i.tty);
     Ok(Aperta { id, cartella: testo, tty })
 }
